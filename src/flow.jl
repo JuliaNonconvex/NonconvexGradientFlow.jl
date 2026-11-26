@@ -1,0 +1,603 @@
+# ------------------------------------------------------------------
+# NullSpaceAlg: the null-space gradient flow of Feppon–Allaire–Dapogny
+# (ESAIM: COCV 26 (2020) 90).
+#
+# The search direction is
+#     d = -(αJ ξ_J + αC ξ_C)
+# where ξ_J is the projection of the objective gradient onto the cone of
+# feasible directions (a dual QP over the active ∪ violated constraints)
+# and ξ_C is a Gauss–Newton range-space step on the violated constraints,
+# giving exponential feasibility decay along the flow. The ODE is
+# integrated with forward Euler (or Heun) and an adaptive step size.
+# ------------------------------------------------------------------
+
+"""
+    NullSpaceAlg
+
+The null-space gradient flow optimizer of Feppon–Allaire–Dapogny (ESAIM:
+COCV 26 (2020) 90): a first-order ODE-based solver for nonlinear
+equality- and inequality-constrained problems (and semidefinite
+constraints through the NonconvexSemidefinite extension). The search
+direction is `-(αJ ξ_J + αC ξ_C)` with `ξ_J` the null-space step (the
+projection of the objective gradient onto the null space of the tangency
+set identified by a dual QP) and `ξ_C` the Gauss–Newton range-space step
+(exponential feasibility decay). Configure with [`NullSpaceOptions`](@ref);
+the result is a [`NullSpaceResult`](@ref).
+
+```julia
+result = optimize(model, NullSpaceAlg(), x0; options=NullSpaceOptions())
+```
+"""
+struct NullSpaceAlg <: AbstractOptimizer end
+
+# `NullSpaceAlg` supports linear and nonlinear equality, inequality and
+# semidefinite constraints (semidefinite through the
+# NonconvexGradientFlowSDPExt extension, loaded with
+# NonconvexSemidefinite.jl), box bounds and unbounded continuous
+# variables. Integer variables are not supported.
+function NonconvexCore.solver_capabilities(::NullSpaceAlg)
+    return ConstraintCapabilities(;
+        linear_eq=true,
+        nonlinear_eq=true,
+        linear_ineq=true,
+        nonlinear_ineq=true,
+        linear_sd=true,
+        nonlinear_sd=true,
+        box=true,
+        continuous=true,
+        binary=false,
+        integer=false,
+        infinite_bounds=true,
+    )
+end
+
+mutable struct NullSpaceWorkspace{M,X,O} <: Workspace
+    model::M
+    x0::X
+    optimizer::NullSpaceAlg
+    options::O
+    callback::Any
+    convcriteria::Any
+    state::Any
+end
+
+function Workspace(
+    model::VecModel,
+    optimizer::NullSpaceAlg,
+    x0::AbstractVector,
+    args...;
+    options::NullSpaceOptions=NullSpaceOptions(),
+    callback=NoCallback(),
+    convcriteria=KKTCriteria(),
+    kwargs...,
+)
+    any(model.integer) && throw(
+        ArgumentError(
+            "NullSpaceAlg cannot handle integer variables: the gradient flow " *
+            "requires continuous variables.",
+        ),
+    )
+    isempty(model.set_constraints.fs) || throw(
+        ArgumentError(
+            "NullSpaceAlg does not support function-in-set constraints; use " *
+            "classical equality/inequality/semidefinite constraints " *
+            "(`add_eq_constraint!`, `add_ineq_constraint!`, " *
+            "`add_sd_constraint!`).",
+        ),
+    )
+    return NullSpaceWorkspace(
+        model, copy(x0), optimizer, options, callback, convcriteria, nothing
+    )
+end
+
+# ------------------------------------------------------------------
+# Linear-equality pre-elimination (Core's nullspace_transform)
+# ------------------------------------------------------------------
+
+# Apply Core's nullspace_transform when the model has linear equalities.
+# Conservative guard: only when there are no function-in-set constraints and
+# all variable blocks are plain intervals, so the transformed model stays
+# inside the classical eq/ineq/sd feature set of the flow.
+function _pre_eliminate(model::VecModel, x0::AbstractVector, flag::Bool)
+    flag || return model, copy(x0), identity
+    all_intervals = all(v -> v.set isa Interval, model.set_variables)
+    isempty(model.set_constraints.fs) && all_intervals || return model, copy(x0), identity
+    NonconvexCore._linear_equality_rows(model) === nothing &&
+        return model, copy(x0), identity
+    rm, z0, mapz = NonconvexCore.nullspace_transform(model)
+    return rm, z0, mapz
+end
+
+# ------------------------------------------------------------------
+# Evaluation helpers
+# ------------------------------------------------------------------
+
+_grad(f, x, fcalls) = begin
+    v, g = NonconvexCore.value_gradient(f, x)
+    fcalls[] += 1
+    return v, g
+end
+
+_jac(f, x, fcalls) = begin
+    v, J = NonconvexCore.value_jacobian(f, x)
+    fcalls[] += 1
+    return v, J
+end
+
+function _eval_eq(eq_fs, x, n, fcalls)
+    h = Float64[]
+    Jh = Matrix{Float64}(undef, 0, n)
+    for c in eq_fs
+        if c.f isa LinearFunction
+            # First-class linear constraints: analytic Jacobian (also
+            # avoids AD through the offset branch of LinearFunction).
+            v = c(x)
+            fcalls[] += 1
+            append!(h, v)
+            Jh = vcat(Jh, Matrix{Float64}(c.f.A))
+        else
+            v, Jc = _jac(z -> c(z), x, fcalls)
+            append!(h, v)
+            Jh = vcat(Jh, Matrix{Float64}(Jc))
+        end
+    end
+    return h, Jh
+end
+
+function _eval_ineq(ineq_fs, x, n, fcalls)
+    g = Float64[]
+    Jg = Matrix{Float64}(undef, 0, n)
+    for c in ineq_fs
+        if c.f isa LinearFunction
+            # First-class linear constraints: analytic Jacobian (also
+            # avoids AD through the offset branch of LinearFunction).
+            v = c(x)
+            fcalls[] += 1
+            append!(g, v)
+            Jg = vcat(Jg, Matrix{Float64}(c.f.A))
+        else
+            v, Jc = _jac(z -> c(z), x, fcalls)
+            append!(g, v)
+            Jg = vcat(Jg, Matrix{Float64}(Jc))
+        end
+    end
+    return g, Jg
+end
+
+# The box bounds as first-class inequality rows: l - x ≤ 0 and x - u ≤ 0.
+function _box_rows(m::VecModel, x::AbstractVector)
+    n = length(x)
+    l = m.box_min
+    u = m.box_max
+    g = Float64[]
+    J = Matrix{Float64}(undef, 0, n)
+    for i in 1:n
+        if isfinite(l[i])
+            push!(g, l[i] - x[i])
+            e = zeros(n)
+            e[i] = -1.0
+            J = vcat(J, e')
+        end
+        if isfinite(u[i])
+            push!(g, x[i] - u[i])
+            e = zeros(n)
+            e[i] = 1.0
+            J = vcat(J, e')
+        end
+    end
+    return g, J
+end
+
+# ------------------------------------------------------------------
+# Directions
+# ------------------------------------------------------------------
+
+# Gauss–Newton direction Jᵀ (J Jᵀ)⁺ r: the minimal-norm d with J d = r on
+# the reachable subspace (rank-safe).
+function _gauss_newton(J::Matrix{Float64}, r::AbstractVector)
+    JJ = J * J'
+    return J' * (pinv(JJ) * r)
+end
+
+# Drop the rows of (value, Jacobian) with a numerically zero Jacobian row:
+# such constraints have no first-order effect and their Gauss–Newton
+# pseudo-inverses blow up (e.g. linear equalities re-composed with the
+# nullspace-transform mapper). A row is kept iff its norm is at least
+# `tol` times the largest row norm (and at least `tol` absolutely).
+# Returns `(values, J, keep)` with `keep` the row mask.
+function _screen_rows(values::AbstractVector, J::Matrix{Float64}; tol=1e-12)
+    m = size(J, 1)
+    m == 0 && return values, J, trues(0)
+    scale = maximum(i -> norm(@view J[i, :]), 1:m; init=0.0)
+    keep = [norm(@view J[i, :]) >= tol * max(1.0, scale) for i in 1:m]
+    all(keep) && return values, J, keep
+    return values[keep], J[keep, :], keep
+end
+
+# The null-space step ξ_J: with Ĩ the saturated ∪ violated inequality set and
+# Î ⊂ Ĩ the tangency subset identified by the paper's dual QP (3.9) —
+# min ‖∇f + Aᵀλ + Cᵀμ‖² over λ free and μ ≥ 0 (the projection of −∇f onto
+# the normal cone; μ*_i > 0 iff plain gradient descent would increase
+# h_i) — ξ_J is the projection of ∇f onto the *null space* of the tangency
+# set, {d : A d = 0, C_Î d = 0} (formula (3.24) of the paper). The
+# range-space step ξ_C is the Gauss–Newton direction over all of Ĩ
+# (formula (3.7)), giving exponential feasibility decay. Returns
+# (ξJ, λ, μ, Λ, W) where the multipliers are those of the dual QP.
+function _null_direction(∇f, A, C, ::Nothing, options, warm)
+    p = collect(float.(∇f))
+    # The paper's dual QP in the mirror variables of the solver:
+    # min ‖p + Aᵀλ + Cᵀμ‖² = min ‖(-p) - Aᵀλ' - Cᵀμ‖² over λ' = -λ free,
+    # μ ≥ 0.
+    if options.dual_solver === :activeset
+        W0 = warm === nothing ? nothing : warm.W
+        _, λ′, μ, W = project_feasible_direction(.-p, A, C; W0=W0)
+    else
+        λ0 = warm === nothing ? nothing : (warm.λ === nothing ? nothing : .-warm.λ)
+        μ0 = warm === nothing ? nothing : warm.μ
+        _, λ′, μ, W = project_feasible_direction_pg(
+            .-p, A, C; λ0=λ0, μ0=μ0, maxit=options.dual_solver_iters
+        )
+    end
+    ξJ = _null_space_projection(p, A, C[W, :])
+    return ξJ, .-λ′, μ, nothing, W
+end
+
+# The projection of p onto {d : M d = 0}: p - Mᵀ(M Mᵀ)⁺ M p (rank-safe).
+function _null_space_projection(p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix)
+    M = _stack(Matrix{Float64}(A), Matrix{Float64}(C))
+    isempty(M) && return copy(float.(p))
+    ν = _solve_normal(M, M * collect(float.(p)))
+    return collect(float.(p)) .- M' * ν
+end
+
+function _stack(A::Matrix{Float64}, C::Matrix{Float64})
+    return size(A, 1) == 0 ? C : (size(C, 1) == 0 ? A : vcat(A, C))
+end
+
+function _null_direction(∇f, A, C, sd, options, warm)
+    return throw(
+        ArgumentError(
+            "The model has semidefinite constraints but NonconvexSemidefinite is " *
+            "not loaded; load it to enable the conic null-space projection " *
+            "(NonconvexGradientFlowSDPExt).",
+        ),
+    )
+end
+
+# ------------------------------------------------------------------
+# Semidefinite hooks (overridden by NonconvexGradientFlowSDPExt)
+# ------------------------------------------------------------------
+
+# The per-block data of the semidefinite constraints at x, or `nothing`
+# when the model has none. Base: error when semidefinite constraints are
+# present without the extension (the extension's `VecModel` method is more
+# specific and takes over).
+function _sd_blocks(m, x, fcalls, options)
+    isempty(m.sd_constraints.fs) && return nothing
+    return throw(
+        ArgumentError(
+            "The model has semidefinite constraints but NonconvexSemidefinite is " *
+            "not loaded; load it to enable the conic null-space projection " *
+            "(NonconvexGradientFlowSDPExt).",
+        ),
+    )
+end
+
+_sd_violation(m::VecModel, x, ::Nothing) = 0.0
+_sd_range(m::VecModel, x, ::Nothing) = zeros(length(m.box_min))
+
+# ------------------------------------------------------------------
+# The main loop
+# ------------------------------------------------------------------
+
+function optimize!(w::NullSpaceWorkspace)
+    @unpack model, x0, optimizer, options, callback = w
+    tol = options.tol === nothing ? Tolerance() : options.tol
+    m, x, mapz = _pre_eliminate(model, x0, options.eliminate_linear_eq)
+    obj = m.objective
+    n = length(m.box_min)
+    fcalls = Ref(0)
+    x = float.(collect(x))
+    x0r = copy(x)   # the initial point in the (possibly reduced) space
+
+    eq_fs = m.eq_constraints.fs
+    ineq_fs = m.ineq_constraints.fs
+
+    # The direction at a point: full evaluation + the null/range steps,
+    # plus the merit function of the paper's Lemma 4.1 whose gradient at x
+    # equals αJ ξJ + αC ξC.
+    warm = w.state
+    function dirfun(x)
+        fx, ∇f = _eval_objective(obj, x, fcalls)
+        h, Jh = _eval_eq(eq_fs, x, n, fcalls)
+        h, Jh, kept_eq = _screen_rows(h, Jh)
+        g, Jg = _eval_ineq(ineq_fs, x, n, fcalls)
+        gb, Jb = _box_rows(m, x)
+        g = vcat(g, gb)
+        Jg = vcat(Jg, Jb)
+        g, Jg, kept_g = _screen_rows(g, Jg)
+        sd = _sd_blocks(m, x, fcalls, options)
+        viol = _violation(h, g, _sd_violation(m, x, sd))
+        # Ĩ_ε: the constraints felt from a short distance (paper §4.1),
+        # ε_i = tangency_tol * max(1, ‖∇g_i‖).
+        ε = options.tangency_tol .* max.(1.0, vec(sqrt.(sum(abs2, Jg; dims=2))))
+        I = findall(g .>= .-ε)
+        C = Jg[I, :]
+        # Range-space step: Gauss–Newton over the equalities and Ĩ_ε
+        # (the paper's I* = Ĩ ∪ Î_ε, formula (4.5)).
+        ξC = isempty(h) ? zeros(n) : _gauss_newton(Jh, h)
+        if !isempty(I)
+            ξC .+= _gauss_newton(C, g[I])
+        end
+        ξC .+= _sd_range(m, x, sd)
+        # Null-space step: the tangency set from the dual QP, then the
+        # projection of ∇f onto its null space (formula (4.4)).
+        cand = nothing
+        if obj === nothing
+            ξJ = zeros(n)
+            λ = zeros(size(Jh, 1))
+            μI = zeros(length(I))
+            Λ = nothing
+            W = Int[]
+        else
+            cand = _candidate_sd(sd, options)
+            ξJ, λ, μI, Λ, W = _null_direction(∇f, Jh, C, cand, options, warm)
+        end
+        d = .-options.αJ .* ξJ .- options.αC .* ξC
+        Δt_cap = _sd_step_cap(sd, d, tol)
+        # The full-length inequality multipliers (zeros on the inactive
+        # outputs) for the result; μI is the QP-level vector (length |I|)
+        # used for warm starts.
+        μfull = zeros(length(g))
+        μfull[I] .= μI
+        # The merit (Lemma 4.1): φ(x) = αJ J + ΛᵀC_Ĩ + (αC/2) C_Ĩᵀ S C_Ĩ with
+        # S = (DC_Ĩ DC_Ĩᵀ)⁻¹ and Λ the dual-QP multipliers; ∇φ(x) = αJ ξJ + αC ξC.
+        DC = _stack(Jh, C)
+        S = isempty(DC) ? zeros(0, 0) : pinv(DC * DC')
+        Λvec = [λ; μI]
+        CI_x = isempty(I) ? copy(h) : vcat(h, g[I])
+        Λfull = _pad_sd_multipliers(sd, cand, Λ)
+        sdlin, sdquad = _sd_merit_terms(m, x, Λfull)
+        φ =
+            options.αJ * fx +
+            dot(Λvec, CI_x) +
+            (options.αC / 2) * dot(CI_x, S * CI_x) +
+            sdlin +
+            (options.αC / 2) * sdquad
+        mer = function (xt)
+            fxt = obj === nothing ? 0.0 : obj(xt)
+            fcalls[] += 1
+            ht = _eval_values(eq_fs, xt, fcalls)[kept_eq]
+            gt = _eval_values(ineq_fs, xt, fcalls)
+            gbt, _ = _box_rows(m, xt)
+            gscreened = vcat(gt, gbt)[kept_g]
+            CIt = isempty(I) ? ht : vcat(ht, gscreened[I])
+            sl, sq = _sd_merit_terms(m, xt, Λfull)
+            return options.αJ * fxt +
+                   dot(Λvec, CIt) +
+                   (options.αC / 2) * dot(CIt, S * CIt) +
+                   sl +
+                   (options.αC / 2) * sq
+        end
+        return (
+            d=d,
+            ξJ=ξJ,
+            viol=viol,
+            fx=fx,
+            λ=λ,
+            μI=μI,
+            μfull=μfull,
+            Λ=Λfull,
+            W=W,
+            φ=φ,
+            mer=mer,
+            Δt_cap=Δt_cap,
+        )
+    end
+
+    # One step of the ODE integrator starting from x along d1.
+    function step_with(x, d1, Δt)
+        options.integrator === :euler && return x .+ Δt .* d1
+        xt = x .+ Δt .* d1
+        d2 = dirfun(xt).d
+        return x .+ (Δt / 2) .* (d1 .+ d2)
+    end
+
+    trajectory = Tuple{typeof(x),Float64,Float64}[]
+    viol_history = Float64[]
+    status = :max_iter
+    maxiter_reached = true
+    flow_time = 0.0
+    iter = 0
+    λ = Float64[]
+    μI = Float64[]
+    μfull = Float64[]
+    Λ = nothing
+    W = Int[]
+    fx = 0.0
+    viol = Inf
+    ξJ = zeros(n)
+
+    for k in 1:options.max_iter
+        info = dirfun(x)
+        d = info.d
+        ξJ = info.ξJ
+        viol = info.viol
+        fx = info.fx
+        λ = info.λ
+        Λ = info.Λ
+        W = info.W
+        μI = info.μI
+        μfull = info.μfull
+        φ = info.φ
+        mer = info.mer
+
+        # Convergence assessment on the CURRENT iterate (the reported
+        # minimizer is the point where the KKT conditions hold, not the
+        # point one step past it).
+        kkt_res = obj === nothing ? viol : max(norm(ξJ, Inf), viol)
+        converged = if obj === nothing
+            viol <= tol.infeas
+        else
+            (kkt_res <= tol.kkt && viol <= tol.infeas)
+        end
+        if converged
+            status = :converged
+            maxiter_reached = false
+            break
+        end
+
+        Δt = if options.Δt === :adaptive
+            t = 0.0
+            t0 = min(options.Δt_init, info.Δt_cap)
+            for kk in 1:options.max_step_trials
+                tt = t0 / 2^(kk - 1)
+                xt = step_with(x, d, tt)
+                if mer(xt) < φ
+                    t = tt
+                    break
+                end
+            end
+            t == 0.0 ? t0 / 2^(options.max_step_trials - 1) : t
+        else
+            Float64(options.Δt)
+        end
+        x_new = step_with(x, d, Δt)
+        f_new, viol_new = _objective_and_violation(m, obj, x_new, fcalls, options)
+        flow_time += Δt
+        iter = k
+
+        Δx = norm(x_new .- x, Inf)
+        push!(viol_history, viol_new)
+        options.keep_all && push!(trajectory, (copy(x_new), f_new, viol_new))
+        callback(copy(x_new))
+
+        stalled = Δx <= tol.x && viol_new <= tol.infeas
+        if stalled
+            status = :stalled
+            maxiter_reached = false
+            x = x_new
+            fx = f_new
+            viol = viol_new
+            break
+        end
+        x = x_new
+        fx = f_new
+        viol = viol_new
+        warm = (; W=copy(W), λ=copy(λ), μ=copy(μI), Λ=Λ)
+    end
+
+    convstate = ConvergenceState{Float64}(;
+        Δx=iter == 0 ? Inf : norm(x .- x0r, Inf),
+        Δf=obj === nothing ? Inf : (iter == 0 ? Inf : abs(fx - obj(x0r))),
+        relΔf=Inf,
+        kkt_residual=obj === nothing ? viol : max(norm(ξJ, Inf), viol),
+        ipopt_residual=obj === nothing ? viol : max(norm(ξJ, Inf), viol),
+        infeas=viol,
+        x_converged=status !== :max_iter,
+        fabs_converged=status !== :max_iter,
+        frel_converged=status !== :max_iter,
+        kkt_converged=status === :converged,
+        ipopt_converged=status === :converged,
+        infeas_converged=viol <= tol.infeas,
+        f_increased=false,
+        converged=status === :converged,
+    )
+    w.state = (; W=copy(W), λ=copy(λ), μ=copy(μI), Λ=Λ)
+    gr = GenericResult(
+        optimizer,
+        copy(x0),
+        mapz(copy(x)),
+        obj === nothing ? 0.0 : fx,
+        iter,
+        maxiter_reached,
+        tol,
+        convstate,
+        fcalls[],
+    )
+    return NullSpaceResult(
+        mapz(copy(x)),
+        obj === nothing ? 0.0 : fx,
+        gr,
+        trajectory,
+        (λ, μfull, Λ),
+        copy(W),
+        viol_history,
+        flow_time,
+        status,
+    )
+end
+
+function _eval_objective(obj::Nothing, x, fcalls)
+    return 0.0, zeros(length(x))
+end
+
+function _eval_objective(obj, x, fcalls)
+    return _grad(z -> obj(z), x, fcalls)
+end
+
+# Value-only evaluation of a collection of constraints (no Jacobians).
+function _eval_values(fs, x, fcalls)
+    out = Float64[]
+    for c in fs
+        append!(out, c(x))
+        fcalls[] += 1
+    end
+    return out
+end
+
+function _violation(h, g, v_sd)
+    v_eq = isempty(h) ? 0.0 : maximum(abs, h)
+    v_ineq = isempty(g) ? 0.0 : maximum(max.(g, 0.0); init=0.0)
+    return max(v_eq, v_ineq, v_sd)
+end
+
+function _objective_and_violation(m::VecModel, obj, x, fcalls, options)
+    fx = obj === nothing ? 0.0 : obj(x)
+    fcalls[] += 1
+    h = _eval_values(m.eq_constraints.fs, x, fcalls)
+    g = _eval_values(m.ineq_constraints.fs, x, fcalls)
+    gb, _ = _box_rows(m, x)
+    sd = _sd_blocks(m, x, fcalls, options)
+    return fx, _violation(h, vcat(g, gb), _sd_violation(m, x, sd))
+end
+
+# The semidefinite terms of the merit function: the linear part
+# Σ⟨Λ_j, P_j(x)⟩ and the quadratic part Σ‖P_j(x) - Π_{S₊ⁿ}(P_j(x))‖²_F.
+# Base: no semidefinite constraints. The SDP extension adds the `Vector`
+# method (dispatched on the multiplier list).
+_sd_merit_terms(m, x, ::Nothing) = (0.0, 0.0)
+
+# The upper bound on the step size imposed by the semidefinite constraints:
+# `Inf` in the base package (no semidefinite constraints). The SDP
+# extension caps Δt for violated blocks so the per-step change of the
+# block stays within a fraction of its violation scale — near the PSD
+# boundary the eigenvector rotation regenerates violation faster than the
+# Gauss–Newton pull when the step is too large (a discrete 2-cycle), so
+# the step is limited to keep the feasibility dynamics stable.
+_sd_step_cap(sd, d, tol) = Inf
+
+# Pad the per-candidate conic multipliers into one matrix per semidefinite
+# constraint (zeros for the blocks outside the tangency set).
+function _pad_sd_multipliers(sd, cand, Λ)
+    (Λ === nothing || sd === nothing) && return nothing
+    out = [zeros(b.dim, b.dim) for b in sd]
+    for (b, Λj) in zip(cand, Λ)
+        out[b.idx] = Λj
+    end
+    return out
+end
+
+# The semidefinite blocks entering the conic QP: the active ∪ violated
+# blocks (the paper's Ĩ_ε; the dual QP decides whether the flow stays
+# tangent to a violated block or lets it re-enter the feasible domain).
+# The tangent-cone basis Q0 (eigenvectors with eigenvalue ≤ rank_tol) is
+# the same for both: T_{S₊ⁿ}(Π(P)) for a violated P.
+function _candidate_sd(::Nothing, options)
+    return nothing
+end
+
+function _candidate_sd(sd::Vector, options)
+    out = Any[b for b in sd if b.active || b.violated]
+    return isempty(out) ? nothing : out
+end

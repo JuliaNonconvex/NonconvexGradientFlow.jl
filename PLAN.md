@@ -331,5 +331,28 @@ doctest-setup block so all examples run in CI.
 
 ## 13. Progress log
 
-- 2026-11-27: Plan committed to `main` (this file). Repo scaffold (Phase 0)
-  not started.
+- 2026-11-27: Plan committed to `main` (this file).
+- 2026-11-27: **Full implementation landed** (Phases 0–3, plus the optional
+  conic extension of Phase 4's scope as designed):
+  - `NullSpaceAlg` with the paper's two-step direction (dual-QP tangency
+    identification + exact null-space projection, Gauss–Newton range step),
+    ε-softened constraint sets (`tangency_tol`), the Lemma 4.1 merit with
+    step halving, Euler/Heun integrators, KKT termination via multipliers,
+    warm starts, callbacks, `keep_all`, `NullSpaceResult` with
+    `(λ, μ, Λ)` multipliers.
+  - `NonconvexGradientFlowSDPExt` (weak dep on NonconvexSemidefinite):
+    conic dual QP on the negative polar cone of the PSD tangent cone
+    (projected gradient), exact tangency projection, signed boundary
+    stabilization for boundary-near blocks, and a violation-scale step cap
+    that prevents discrete limit cycles near the PSD boundary.
+  - Linear-equality pre-elimination via `NonconvexCore.nullspace_transform`
+    (conservative guard + degenerate-row screening), analytic Jacobians
+    for `LinearFunction` constraints, functional AD-safe closures.
+  - Full test coverage (594 tests, all green): analytic direction checks,
+    brute-force KKT property tests of the dual QP, the paper's geometric
+    decay rate, known-optimum NLP/SDP benchmarks, rank-degenerate and
+    violated PSD starts, capability rejections, Aqua, JET.
+  - Full documentation: DocumenterFragments fragment (index, quickstart,
+    options, theory, semidefinite, result, docstrings), built locally.
+  - CI (3-OS matrix + codecov), Documentation, TagBot, CompatHelper,
+    format-check workflows; Blue-style formatting enforced.

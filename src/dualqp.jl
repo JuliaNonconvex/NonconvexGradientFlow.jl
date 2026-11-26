@@ -1,0 +1,172 @@
+# ------------------------------------------------------------------
+# The dual QP: the projection of a vector p onto the cone of feasible
+# directions {d : A d = 0, C d ≤ 0} (A: equality Jacobian rows, C: the
+# Jacobian rows of the active ∪ violated inequality outputs).
+#
+# Two solvers:
+#  - `project_feasible_direction`: an active-set iteration on the
+#    multipliers (Goldfarb–Idnani style): the working set W holds the rows
+#    of C currently at equality, the projection onto {d : A d = 0,
+#    C_W d = 0} is solved in closed form (normal equations with a
+#    pseudo-inverse, rank-safe), negative multipliers are dropped and the
+#    most violated row is added until the KKT system holds.
+#  - `project_feasible_direction_pg`: a projected-gradient iteration on the
+#    dual variables (λ free, μ ≥ 0) of the equivalent least-squares
+#    problem min ‖p - Aᵀλ - Cᵀμ‖² — the fallback and the workhorse of the
+#    semidefinite extension (which adds PSD-cone blocks).
+# ------------------------------------------------------------------
+
+# The projection of p onto {d : M d = 0} (M = [A; C_W]): d = p - Mᵀν with
+# ν = (M Mᵀ)⁺ (M p). Returns (d, λ, μ_W) splitting ν into the equality and
+# working-set parts.
+function _eq_projection(
+    p::AbstractVector, A::Matrix{Float64}, C::Matrix{Float64}, W::Vector{Int}
+)
+    m_eq = size(A, 1)
+    M = if m_eq == 0
+        C[W, :]
+    elseif isempty(W)
+        A
+    else
+        vcat(A, C[W, :])
+    end
+    if isempty(M)
+        return copy(p), zeros(m_eq), zeros(0)
+    end
+    ν = _solve_normal(M, M * p)
+    d = p .- M' * ν
+    return d, ν[1:m_eq], ν[(m_eq + 1):end]
+end
+
+# Least-squares solution of M Mᵀ ν = y (consistent whenever y ∈ range(M));
+# rank-safe via the pseudo-inverse.
+function _solve_normal(M::AbstractMatrix, y::AbstractVector)
+    return pinv(M * M') * y
+end
+
+# The row of C d violating C d ≤ 0 the most (or nothing).
+function _most_violated(Cd::AbstractVector, tol::Real)
+    idx = findall(>(tol), Cd)
+    isempty(idx) && return 0, nothing
+    j = argmax(@view Cd[idx])
+    return idx[j], Cd[idx[j]]
+end
+
+"""
+    project_feasible_direction(p, A, C; W0 = nothing, tol = 1e-10)
+
+Projects `p` onto the cone of feasible directions `{d : A d = 0, C d ≤ 0}`
+via an active-set iteration on the inequality multipliers (Goldfarb–Idnani
+style). Returns `(d, λ, μ, W)` with `d = p - Aᵀλ - Cᵀμ`, `μ ≥ 0` supported
+on the working set `W`, `A d = 0` and `C d ≤ 0` up to `tol`. `W0` (an
+iterable of row indices) warm-starts the working set.
+"""
+function project_feasible_direction(
+    p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix; W0=nothing, tol=1e-10
+)
+    p = collect(float.(p))
+    A = Matrix{Float64}(A)
+    C = Matrix{Float64}(C)
+    m = size(C, 1)
+    m_eq = size(A, 1)
+    if m == 0 && m_eq == 0
+        return copy(p), Float64[], Float64[], Int[]
+    end
+    W = W0 === nothing ? Int[] : sort!(Int[W0...])
+    d, λ, μW = _eq_projection(p, A, C, W)
+    maxiter = max(10 * (m + m_eq) + 20, 100)
+    for _ in 1:maxiter
+        if !isempty(W)
+            j = argmin(μW)
+            if μW[j] < -tol
+                deleteat!(W, j)
+                d, λ, μW = _eq_projection(p, A, C, W)
+                continue
+            end
+        end
+        i, _ = _most_violated(C * d, tol)
+        i == 0 && break
+        push!(W, i)
+        sort!(W)
+        d, λ, μW = _eq_projection(p, A, C, W)
+    end
+    μ = zeros(m)
+    μ[W] .= μW
+    return d, λ, μ, W
+end
+
+# The KKT residual of the dual least-squares problem: primal feasibility
+# (A d = 0, C d ≤ 0), dual feasibility (μ ≥ 0) and complementarity.
+function _dual_kkt_residual(d, A, C, μ)
+    r1 = size(A, 1) == 0 ? 0.0 : maximum(abs, A * d)
+    r2 = size(C, 1) == 0 ? 0.0 : maximum(max.(C * d, 0.0); init=0.0)
+    r3 = isempty(μ) ? 0.0 : maximum(-μ; init=0.0)
+    r4 = isempty(μ) ? 0.0 : maximum(μ .* max.(-(C * d), 0.0); init=0.0)
+    return max(r1, r2, r3, r4)
+end
+
+"""
+    project_feasible_direction_pg(p, A, C; λ0 = nothing, μ0 = nothing,
+                                  maxit = 2000, tol = 1e-10)
+
+Projects `p` onto the cone of feasible directions `{d : A d = 0, C d ≤ 0}`
+by a projected-gradient iteration on the dual of the equivalent
+least-squares problem `min ‖p - Aᵀλ - Cᵀμ‖²` over `λ` free and `μ ≥ 0`
+(the dual of the projection QP; strong duality holds since `d = 0` is
+always feasible). Returns `(d, λ, μ, W)`. `λ0`/`μ0` warm-start the
+multipliers.
+"""
+function project_feasible_direction_pg(
+    p::AbstractVector,
+    A::AbstractMatrix,
+    C::AbstractMatrix;
+    λ0=nothing,
+    μ0=nothing,
+    maxit=2000,
+    tol=1e-10,
+)
+    p = collect(float.(p))
+    A = Matrix{Float64}(A)
+    C = Matrix{Float64}(C)
+    m_eq = size(A, 1)
+    m_in = size(C, 1)
+    λ = λ0 === nothing ? zeros(m_eq) : collect(float.(λ0))
+    μ = μ0 === nothing ? zeros(m_in) : collect(float.(μ0))
+    m_eq == length(λ) && m_in == length(μ) ||
+        throw(DimensionMismatch("warm-start multipliers do not match the constraint rows"))
+    d = p .- A' * λ .- C' * μ
+    # The Lipschitz constant of the dual quadratic is ‖[A; C]‖² ≤ (‖A‖ + ‖C‖)².
+    L = max((opnorm(A) + opnorm(C))^2, 1e-12)
+    res = Inf
+    for _ in 1:maxit
+        gλ = .-A * d
+        gμ = .-C * d
+        q = sum(abs2, d) / 2
+        t = 1 / L
+        λt, μt, dt = λ, μ, d
+        while true
+            λt = λ .- t .* gλ
+            μt = max.(μ .- t .* gμ, 0.0)
+            dt = p .- A' * λt .- C' * μt
+            qt = sum(abs2, dt) / 2
+            Δλ = λt .- λ
+            Δμ = μt .- μ
+            # The exact quadratic upper bound (L-Lipschitz gradient).
+            if qt <=
+                q +
+               dot(gλ, Δλ) +
+               dot(gμ, Δμ) +
+               (sum(abs2, Δλ) + sum(abs2, Δμ)) / (2t) +
+               1e-16
+                break
+            end
+            t /= 2
+            t < 1e-16 && break
+        end
+        λ, μ, d = λt, μt, dt
+        res = _dual_kkt_residual(d, A, C, μ)
+        res <= tol && break
+    end
+    W = findall(>(tol), μ)
+    return d, λ, μ, W
+end
