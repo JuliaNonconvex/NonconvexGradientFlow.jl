@@ -72,7 +72,14 @@ function project_feasible_direction(
     if m == 0 && m_eq == 0
         return copy(p), Float64[], Float64[], Int[]
     end
-    W = W0 === nothing ? Int[] : sort!(Int[W0...])
+    # Sanitize the warm start: the working set indexes the *previous*
+    # candidate set, which may differ from the current one (and may carry
+    # duplicates from earlier degenerate solves).
+    W = if W0 === nothing
+        Int[]
+    else
+        filter!(w -> 1 <= w <= m, unique!(sort!(Int[W0...])))
+    end
     d, λ, μW = _eq_projection(p, A, C, W)
     maxiter = max(10 * (m + m_eq) + 20, 100)
     for _ in 1:maxiter
@@ -86,6 +93,10 @@ function project_feasible_direction(
         end
         i, _ = _most_violated(C * d, tol)
         i == 0 && break
+        # A row already in the working set can only violate through the
+        # numerical residue of a degenerate (linearly dependent) system;
+        # re-adding it cannot improve the projection.
+        i in W && break
         push!(W, i)
         sort!(W)
         d, λ, μW = _eq_projection(p, A, C, W)
