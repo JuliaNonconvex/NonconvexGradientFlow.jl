@@ -225,21 +225,21 @@ end
 # (ξJ, λ, μ, Λ, W) where the multipliers are those of the dual QP.
 function _null_direction(∇f, A, C, ::Nothing, options, warm)
     p = collect(float.(∇f))
-    # The paper's dual QP in the mirror variables of the solver:
-    # min ‖p + Aᵀλ + Cᵀμ‖² = min ‖(-p) - Aᵀλ' - Cᵀμ‖² over λ' = -λ free,
-    # μ ≥ 0.
+    # The solver projects -∇f onto the cone {d : A d = 0, C d ≤ 0}:
+    # ‖-∇f - Aᵀλ′ - Cᵀμ′‖² = ‖∇f + Aᵀλ′ + Cᵀμ′‖² (the norm is even), so
+    # λ′ and μ′ ARE the paper's dual-QP multipliers and ξ_J = -d′.
     if options.dual_solver === :activeset
         W0 = warm === nothing ? nothing : warm.W
-        _, λ′, μ, W = project_feasible_direction(.-p, A, C; W0=W0)
+        d′, λ′, μ, W = project_feasible_direction(.-p, A, C; W0=W0)
     else
-        λ0 = warm === nothing ? nothing : (warm.λ === nothing ? nothing : .-warm.λ)
+        λ0 = warm === nothing ? nothing : warm.λ
         μ0 = warm === nothing ? nothing : warm.μ
-        _, λ′, μ, W = project_feasible_direction_pg(
+        d′, λ′, μ, W = project_feasible_direction_pg(
             .-p, A, C; λ0=λ0, μ0=μ0, maxit=options.dual_solver_iters
         )
     end
     ξJ = _null_space_projection(p, A, C[W, :])
-    return ξJ, .-λ′, μ, nothing, W
+    return ξJ, λ′, μ, nothing, W
 end
 
 # The projection of p onto {d : M d = 0}: p - Mᵀ(M Mᵀ)⁺ M p (rank-safe).
