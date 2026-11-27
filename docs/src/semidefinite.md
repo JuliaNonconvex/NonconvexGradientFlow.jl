@@ -59,9 +59,11 @@ result) are nonzero exactly for the tangency blocks.
 
 ## Example
 
-Projecting a symmetric matrix onto the PSD cone:
+Projecting a symmetric matrix onto the PSD cone (requires a
+NonconvexSemidefinite release shipping the
+`NonconvexSemidefiniteGradientFlowExt` extension):
 
-```@example sdp_proj
+```julia
 using NonconvexGradientFlow, NonconvexCore, NonconvexSemidefinite, LinearAlgebra
 
 M = [1.0 0.5; 0.5 -1.0]
@@ -77,7 +79,7 @@ println("λ(X) = ", eigvals(Symmetric(X)))
 A linear SDP against its known optimum — `max tr(C X)` s.t. `X ⪰ 0`,
 `tr(X) ≤ 1` with `C = diag(2, 1)` has the solution `X* = diag(1, 0)`:
 
-```@example sdp_lp
+```julia
 using NonconvexGradientFlow, NonconvexCore, NonconvexSemidefinite, LinearAlgebra
 
 C = [2.0 0.0; 0.0 1.0]
