@@ -17,9 +17,11 @@ direction combines
   violation of the constraints at (at least) an exponential rate.
 
 Semidefinite constraints (`P(x) ⪰ 0`) are supported through the
-`NonconvexGradientFlowSDPExt` extension (loaded automatically when
-NonconvexSemidefinite.jl is loaded): the cone of feasible directions
-becomes conic, over the tangent cone of the positive semidefinite cone.
+`NonconvexSemidefiniteGradientFlowExt` extension, which lives in
+[NonconvexSemidefinite.jl](https://github.com/JuliaNonconvex/NonconvexSemidefinite.jl)
+and loads automatically when both packages are loaded: the cone of
+feasible directions becomes conic, over the tangent cone of the positive
+semidefinite cone.
 
 Main entry points:
 

@@ -27,10 +27,10 @@ search direction combines
 The ODE is integrated with forward Euler (or Heun) and an adaptive step
 size based on the paper's merit function, whose gradient is exactly the
 flow direction. Semidefinite constraints (`P(x) ⪰ 0`) are supported
-through the `NonconvexGradientFlowSDPExt` extension (loaded automatically
-when [NonconvexSemidefinite.jl](https://github.com/JuliaNonconvex/NonconvexSemidefinite.jl)
-is loaded): the dual QP becomes conic, over the tangent cone of the
-positive semidefinite cone.
+through the `NonconvexSemidefiniteGradientFlowExt` extension, which lives
+in [NonconvexSemidefinite.jl](https://github.com/JuliaNonconvex/NonconvexSemidefinite.jl)
+and loads automatically when both packages are loaded: the dual QP becomes
+conic, over the tangent cone of the positive semidefinite cone.
 
 ## Installation
 

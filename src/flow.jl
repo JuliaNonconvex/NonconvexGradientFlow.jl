@@ -32,9 +32,9 @@ struct NullSpaceAlg <: AbstractOptimizer end
 
 # `NullSpaceAlg` supports linear and nonlinear equality, inequality and
 # semidefinite constraints (semidefinite through the
-# NonconvexGradientFlowSDPExt extension, loaded with
-# NonconvexSemidefinite.jl), box bounds and unbounded continuous
-# variables. Integer variables are not supported.
+# NonconvexSemidefiniteGradientFlowExt extension of NonconvexSemidefinite,
+# loaded when NonconvexSemidefinite.jl is loaded), box bounds and unbounded
+# continuous variables. Integer variables are not supported.
 function NonconvexCore.solver_capabilities(::NullSpaceAlg)
     return ConstraintCapabilities(;
         linear_eq=true,
@@ -257,15 +257,17 @@ end
 function _null_direction(∇f, A, C, sd, options, warm)
     return throw(
         ArgumentError(
-            "The model has semidefinite constraints but NonconvexSemidefinite is " *
-            "not loaded; load it to enable the conic null-space projection " *
-            "(NonconvexGradientFlowSDPExt).",
+            "The model has semidefinite constraints but the " *
+            "NonconvexSemidefiniteGradientFlowExt extension is not available; " *
+            "load NonconvexSemidefinite (with the gradient-flow extension) to " *
+            "enable the conic null-space projection.",
         ),
     )
 end
 
 # ------------------------------------------------------------------
-# Semidefinite hooks (overridden by NonconvexGradientFlowSDPExt)
+# Semidefinite hooks (implemented by the NonconvexSemidefiniteGradientFlowExt
+# extension of NonconvexSemidefinite)
 # ------------------------------------------------------------------
 
 # The per-block data of the semidefinite constraints at x, or `nothing`
@@ -276,9 +278,10 @@ function _sd_blocks(m, x, fcalls, options)
     isempty(m.sd_constraints.fs) && return nothing
     return throw(
         ArgumentError(
-            "The model has semidefinite constraints but NonconvexSemidefinite is " *
-            "not loaded; load it to enable the conic null-space projection " *
-            "(NonconvexGradientFlowSDPExt).",
+            "The model has semidefinite constraints but the " *
+            "NonconvexSemidefiniteGradientFlowExt extension is not available; " *
+            "load NonconvexSemidefinite (with the gradient-flow extension) to " *
+            "enable the conic null-space projection.",
         ),
     )
 end

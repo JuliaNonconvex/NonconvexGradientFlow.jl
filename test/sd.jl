@@ -1,7 +1,11 @@
 # The semidefinite extension: tangent-cone construction, the conic dual
-# QP, the PSD range step, rank degeneracy and violated starts.
+# QP, the PSD range step, rank degeneracy and violated starts. The
+# extension lives in NonconvexSemidefinite.jl
+# (NonconvexSemidefiniteGradientFlowExt); the `sd`-tagged testitems are
+# filtered out by `runtests.jl` when the installed NonconvexSemidefinite
+# predates it.
 
-@testitem "SDP extension: tangent cone and conic projection" begin
+@testitem "SDP extension: tangent cone and conic projection" tags = [:sd] begin
     using NonconvexGradientFlow, NonconvexCore, NonconvexSemidefinite, LinearAlgebra, Test
     using NonconvexCore: VecModel, VectorOfFunctions
     using NonconvexGradientFlow: _sd_blocks, _null_direction
@@ -45,7 +49,7 @@
     @test isempty(W)
 end
 
-@testitem "SDP extension: projection onto the PSD cone" begin
+@testitem "SDP extension: projection onto the PSD cone" tags = [:sd] begin
     using NonconvexGradientFlow, NonconvexCore, NonconvexSemidefinite, LinearAlgebra, Test
 
     # min ‖X - M‖²_F s.t. X ⪰ 0 is the projection Π_{S₊ⁿ}(M).
@@ -67,7 +71,7 @@ end
     @test maximum(eigvals(Symmetric(Λ[1]))) <= 1e-8
 end
 
-@testitem "SDP extension: violated start" begin
+@testitem "SDP extension: violated start" tags = [:sd] begin
     using NonconvexGradientFlow, NonconvexCore, NonconvexSemidefinite, LinearAlgebra, Test
 
     # Start outside the cone (indefinite X0): the range step drives the
@@ -86,7 +90,7 @@ end
     @test r.violation_history[1] > 1e-2
 end
 
-@testitem "SDP extension: linear SDP against known optimum" begin
+@testitem "SDP extension: linear SDP against known optimum" tags = [:sd] begin
     using NonconvexGradientFlow, NonconvexCore, NonconvexSemidefinite, LinearAlgebra, Test
 
     # max tr(C X) s.t. X ⪰ 0, tr(X) ≤ 1 with C = diag(2, 1): the optimum
@@ -105,7 +109,7 @@ end
     @test abs(-r.minimum - 2.0) < 1e-4
 end
 
-@testitem "SDP extension: rank-degenerate boundary" begin
+@testitem "SDP extension: rank-degenerate boundary" tags = [:sd] begin
     using NonconvexGradientFlow, NonconvexCore, NonconvexSemidefinite, LinearAlgebra, Test
 
     # The optimum Π(diag(1, -1)) = diag(1, 0) is rank 1: the flow must
@@ -125,7 +129,7 @@ end
     @test minimum(eigvals(Symmetric(X))) <= 1e-3
 end
 
-@testitem "SDP extension: mixed SDP, inequality and equality" begin
+@testitem "SDP extension: mixed SDP, inequality and equality" tags = [:sd] begin
     using NonconvexGradientFlow, NonconvexCore, NonconvexSemidefinite, LinearAlgebra, Test
 
     # min ‖X - M‖²_F s.t. X ⪰ 0 and tr(X) = 1 with M = diag(2, -1). The

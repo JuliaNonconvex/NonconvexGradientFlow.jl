@@ -1,8 +1,9 @@
 # Semidefinite constraints
 
 Semidefinite constraints `P(x) ⪰ 0` (`add_sd_constraint!`) are supported
-through the `NonconvexGradientFlowSDPExt` extension, which loads
-automatically when NonconvexSemidefinite.jl is loaded. Without it, a model
+through the `NonconvexSemidefiniteGradientFlowExt` extension, which lives
+in [NonconvexSemidefinite.jl](https://github.com/JuliaNonconvex/NonconvexSemidefinite.jl)
+and loads automatically when both packages are loaded. Without it, a model
 with semidefinite constraints raises an informative error:
 
 ```julia

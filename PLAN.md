@@ -16,8 +16,10 @@ Schropp & Singer (2000).
    range-space Gauss–Newton step (exponential feasibility decay),
    integrated by forward Euler with adaptive step size.
 2. **SDP generalization (new, unpublished)** — a conic extension of the dual
-   QP over the tangent cone of the PSD cone, delivered as a weak-dep
-   extension on NonconvexSemidefinite (`NonconvexGradientFlowSDPExt`).
+   QP over the tangent cone of the PSD cone, delivered as
+   `NonconvexSemidefiniteGradientFlowExt`, a weak-dep extension of
+   **NonconvexSemidefinite.jl** (the SDP code lives in NonconvexSemidefinite;
+   it loads when both packages are loaded).
    This is the package's research contribution: no null-space-flow method
    for nonlinear SDP exists in the published literature.
 3. Ecosystem citizenship: Core 2 capabilities declaration, the
@@ -45,11 +47,12 @@ NonconvexGradientFlow ───────► NonconvexSemidefinite
   Parameters, Reexport). **No new AD deps** — use Core
   `value_jacobian`/`value_gradient` (AutoReverseDiff default backend →
   functional closures only).
-- `[weakdeps] NonconvexSemidefinite`, `[extensions] NonconvexGradientFlowSDPExt`.
-  The SDP capability is declared `true` only when the extension is loaded;
-  the base package errors with guidance when the model contains
-  `SDConstraint`s without NonconvexSemidefinite (same pattern as
-  NonconvexAugLagLab).
+- No weak dependencies of its own: the semidefinite support is the
+  `NonconvexSemidefiniteGradientFlowExt` extension of NonconvexSemidefinite
+  (which has NonconvexGradientFlow as a weak dep); the base package errors
+  with guidance when the model contains `SDConstraint`s without it. The
+  SDP capability is declared `true` (the extension takes over at runtime,
+  same pattern as NonconvexAugLagLab).
 - The flow is a *first-order feasible-direction* method — closest to the
   SQP/feasible-direction family, **not** to proximal/splitting methods. No
   prox operators appear anywhere.
@@ -73,8 +76,6 @@ NonconvexGradientFlow.jl/
 │   ├── dualqp.jl                 # polyhedral active-set dual QP
 │   ├── options.jl                # NullSpaceOptions, NullSpaceResult
 │   └── capabilities.jl           # solver_capabilities declaration
-├── ext/
-│   └── NonconvexGradientFlowSDPExt.jl  # tangent cones, conic QP, PSD range step
 ├── test/
 │   ├── runtests.jl               # using TestItemRunner; @run_package_tests
 │   ├── Project.toml              # test deps + NonconvexSemidefinite extra
@@ -340,11 +341,12 @@ doctest-setup block so all examples run in CI.
     step halving, Euler/Heun integrators, KKT termination via multipliers,
     warm starts, callbacks, `keep_all`, `NullSpaceResult` with
     `(λ, μ, Λ)` multipliers.
-  - `NonconvexGradientFlowSDPExt` (weak dep on NonconvexSemidefinite):
-    conic dual QP on the negative polar cone of the PSD tangent cone
-    (projected gradient), exact tangency projection, signed boundary
-    stabilization for boundary-near blocks, and a violation-scale step cap
-    that prevents discrete limit cycles near the PSD boundary.
+  - `NonconvexSemidefiniteGradientFlowExt` (lives in NonconvexSemidefinite
+    as a weak-dep extension on NonconvexGradientFlow): conic dual QP on the
+    negative polar cone of the PSD tangent cone (projected gradient),
+    exact tangency projection, signed boundary stabilization for
+    boundary-near blocks, and a violation-scale step cap that prevents
+    discrete limit cycles near the PSD boundary.
   - Linear-equality pre-elimination via `NonconvexCore.nullspace_transform`
     (conservative guard + degenerate-row screening), analytic Jacobians
     for `LinearFunction` constraints, functional AD-safe closures.

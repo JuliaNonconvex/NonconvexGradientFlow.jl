@@ -16,8 +16,9 @@ Feppon–Allaire–Dapogny (ESAIM: COCV 26 (2020) 90).
   starts, callbacks, `keep_all` trajectories and full `NullSpaceResult`
   reporting (equality, inequality and conic multipliers, tangency sets,
   violation history, flow time).
-- **Semidefinite support** (`NonconvexGradientFlowSDPExt`, loaded with
-  NonconvexSemidefinite.jl): the conic dual QP over the tangent cone of
+- **Semidefinite support** (`NonconvexSemidefiniteGradientFlowExt`, a weak-dep
+  extension of NonconvexSemidefinite.jl that loads when both packages are
+  loaded): the conic dual QP over the tangent cone of
   the positive semidefinite cone identifies the PSD blocks the trajectory
   stays tangent to; violated blocks re-enter the feasible domain or stay
   tangent per the dual's decision; boundary-near blocks are stabilized
