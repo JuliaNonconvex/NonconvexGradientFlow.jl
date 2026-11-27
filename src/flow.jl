@@ -338,15 +338,74 @@ function optimize!(w::NullSpaceWorkspace)
     eq_fs = m.eq_constraints.fs
     ineq_fs = m.ineq_constraints.fs
 
+    # Fast path: a JuMP-converted model's shared MathOptInterface Nonlinear
+    # evaluator provides values, gradients and Jacobians in single calls
+    # (the same machinery NonconvexIpopt and the other packages use).
+    # Guarded: the shared evaluator API exists on NonconvexCore master
+    # (newer than the latest registered release).
+    jump = if isdefined(NonconvexCore, :jump_evaluator)
+        NonconvexCore.jump_evaluator(m)
+    else
+        nothing
+    end
+    jstate = if jump === nothing
+        nothing
+    else
+        rows, cols = NonconvexCore.jump_jacobian_structure(jump)
+        (
+            m=jump,
+            n9=jump.nineq,
+            nrows=jump.nineq + jump.neq,
+            gbuf=zeros(jump.nineq + jump.neq),
+            grad=zeros(n),
+            jvals=zeros(length(rows)),
+            rows=rows,
+            cols=cols,
+            sign=jump.objective_sign,
+        )
+    end
+
+    # The objective (value and gradient) through the shared evaluator.
+    function _jump_objective(x, fcalls)
+        v = jstate.sign * NonconvexCore.jump_objective_value(jstate.m, x)
+        NonconvexCore.jump_objective_gradient!(jstate.m, jstate.grad, x)
+        fcalls[] += 1
+        k = obj.multiple[] / fscale
+        return v * k, jstate.grad .* k
+    end
+
+    # The full constraint value vector and dense Jacobian (inequality rows
+    # first), each in one evaluator call.
+    function _jump_constraints(x, fcalls)
+        NonconvexCore.jump_constraint_values!(jstate.m, jstate.gbuf, x)
+        NonconvexCore.jump_jacobian!(jstate.m, jstate.jvals, x)
+        fcalls[] += 2
+        J = Matrix(sparse(jstate.rows, jstate.cols, jstate.jvals, jstate.nrows, n))
+        return copy(jstate.gbuf), J
+    end
+
     # The direction at a point: full evaluation + the null/range steps,
     # plus the merit function of the paper's Lemma 4.1 whose gradient at x
     # equals αJ ξJ + αC ξC.
     warm = w.state
     function dirfun(x)
-        fx, ∇f = _eval_objective(obj, x, fcalls)
-        h, Jh = _eval_eq(eq_fs, x, n, fcalls)
+        fx, ∇f = if jstate === nothing
+            _eval_objective(obj, x, fcalls)
+        else
+            _jump_objective(x, fcalls)
+        end
+        h, Jh, g, Jg = if jstate === nothing
+            h0, Jh0 = _eval_eq(eq_fs, x, n, fcalls)
+            g0, Jg0 = _eval_ineq(ineq_fs, x, n, fcalls)
+            h0, Jh0, g0, Jg0
+        else
+            gv, J = _jump_constraints(x, fcalls)
+            gv[(jstate.n9 + 1):end],
+            J[(jstate.n9 + 1):end, :],
+            gv[1:jstate.n9],
+            J[1:jstate.n9, :]
+        end
         h, Jh, kept_eq = _screen_rows(h, Jh)
-        g, Jg = _eval_ineq(ineq_fs, x, n, fcalls)
         gb, Jb = _box_rows(m, x)
         g = vcat(g, gb)
         Jg = vcat(Jg, Jb)
@@ -402,8 +461,14 @@ function optimize!(w::NullSpaceWorkspace)
         mer = function (xt)
             fxt = obj === nothing ? 0.0 : obj(xt)
             fcalls[] += 1
-            ht = _eval_values(eq_fs, xt, fcalls)[kept_eq]
-            gt = _eval_values(ineq_fs, xt, fcalls)
+            ht, gt = if jstate === nothing
+                _eval_values(eq_fs, xt, fcalls), _eval_values(ineq_fs, xt, fcalls)
+            else
+                gvt = NonconvexCore.jump_constraint_values!(jstate.m, jstate.gbuf, xt)
+                fcalls[] += 1
+                gvt[(jstate.n9 + 1):end], gvt[1:jstate.n9]
+            end
+            ht = ht[kept_eq]
             gbt, _ = _box_rows(m, xt)
             gscreened = vcat(gt, gbt)[kept_g]
             CIt = isempty(I) ? ht : vcat(ht, gscreened[I])
@@ -436,6 +501,30 @@ function optimize!(w::NullSpaceWorkspace)
         xt = x .+ Δt .* d1
         d2 = dirfun(xt).d
         return x .+ (Δt / 2) .* (d1 .+ d2)
+    end
+
+    # The objective value and the maximum violation at a point (used after
+    # each step, with the shared evaluator when available).
+    function final_eval(x)
+        fx = if obj === nothing
+            0.0
+        elseif jstate === nothing
+            v = obj(x)
+            fcalls[] += 1
+            v
+        else
+            _jump_objective(x, fcalls)[1]
+        end
+        h, g = if jstate === nothing
+            _eval_values(eq_fs, x, fcalls), _eval_values(ineq_fs, x, fcalls)
+        else
+            gvt = NonconvexCore.jump_constraint_values!(jstate.m, jstate.gbuf, x)
+            fcalls[] += 1
+            gvt[(jstate.n9 + 1):end], gvt[1:jstate.n9]
+        end
+        gb, _ = _box_rows(m, x)
+        sd = _sd_blocks(m, x, fcalls, options)
+        return fx, _violation(h, vcat(g, gb), _sd_violation(m, x, sd))
     end
 
     trajectory = Tuple{typeof(x),Float64,Float64}[]
@@ -501,7 +590,7 @@ function optimize!(w::NullSpaceWorkspace)
             Float64(options.Δt)
         end
         x_new = step_with(x, d, Δt)
-        f_new, viol_new = _objective_and_violation(m, obj, x_new, fcalls, options)
+        f_new, viol_new = final_eval(x_new)
         flow_time += Δt
         iter = k
 
@@ -596,16 +685,6 @@ function _violation(h, g, v_sd)
     v_eq = isempty(h) ? 0.0 : maximum(abs, h)
     v_ineq = isempty(g) ? 0.0 : maximum(max.(g, 0.0); init=0.0)
     return max(v_eq, v_ineq, v_sd)
-end
-
-function _objective_and_violation(m::VecModel, obj, x, fcalls, options)
-    fx = obj === nothing ? 0.0 : obj(x)
-    fcalls[] += 1
-    h = _eval_values(m.eq_constraints.fs, x, fcalls)
-    g = _eval_values(m.ineq_constraints.fs, x, fcalls)
-    gb, _ = _box_rows(m, x)
-    sd = _sd_blocks(m, x, fcalls, options)
-    return fx, _violation(h, vcat(g, gb), _sd_violation(m, x, sd))
 end
 
 # The semidefinite terms of the merit function: the linear part
