@@ -112,12 +112,6 @@ end
 # Evaluation helpers
 # ------------------------------------------------------------------
 
-_grad(f, x, fcalls) = begin
-    v, g = NonconvexCore.value_gradient(f, x)
-    fcalls[] += 1
-    return v, g
-end
-
 _jac(f, x, fcalls) = begin
     v, J = NonconvexCore.value_jacobian(f, x)
     fcalls[] += 1
@@ -136,7 +130,13 @@ function _eval_eq(eq_fs, x, n, fcalls)
             append!(h, v)
             Jh = vcat(Jh, Matrix{Float64}(c.f.A))
         else
-            v, Jc = _jac(z -> c(z), x, fcalls)
+            v = c(x)
+            fcalls[] += 1
+            # AD on the raw function, not on `z -> c(z)`: Core's
+            # specialized JuMP Jacobian and the FlattenedFunction rrules
+            # give the exact Jacobian.
+            _, Jc = NonconvexCore.value_jacobian(c.f, x)
+            fcalls[] += 1
             append!(h, v)
             Jh = vcat(Jh, Matrix{Float64}(Jc))
         end
@@ -156,7 +156,13 @@ function _eval_ineq(ineq_fs, x, n, fcalls)
             append!(g, v)
             Jg = vcat(Jg, Matrix{Float64}(c.f.A))
         else
-            v, Jc = _jac(z -> c(z), x, fcalls)
+            v = c(x)
+            fcalls[] += 1
+            # AD on the raw function, not on `z -> c(z)`: Core's
+            # specialized JuMP Jacobian and the FlattenedFunction rrules
+            # give the exact Jacobian.
+            _, Jc = NonconvexCore.value_jacobian(c.f, x)
+            fcalls[] += 1
             append!(g, v)
             Jg = vcat(Jg, Matrix{Float64}(Jc))
         end
@@ -303,6 +309,20 @@ function optimize!(w::NullSpaceWorkspace)
     x = float.(collect(x))
     x0r = copy(x)   # the initial point in the (possibly reduced) space
 
+    # Objective scaling: the scheme is constraint-scale-invariant but not
+    # objective-scale-invariant; badly scaled objectives (e.g. AC-OPF
+    # costs) destabilize the flow. :auto minimizes J/s with
+    # s = max(1, ‖∇J(x0)‖∞); the result is mapped back below.
+    fscale = 1.0
+    if options.objective_scale === :auto && obj !== nothing
+        _, g0 = _eval_objective(obj, x, fcalls)
+        fscale = max(norm(g0, Inf), 1.0)
+        if fscale > 1.0
+            obj0 = obj
+            obj = Objective(x -> obj0(x) / fscale, obj0.multiple, obj0.flags)
+        end
+    end
+
     eq_fs = m.eq_constraints.fs
     ineq_fs = m.ineq_constraints.fs
 
@@ -326,12 +346,13 @@ function optimize!(w::NullSpaceWorkspace)
         ε = options.tangency_tol .* max.(1.0, vec(sqrt.(sum(abs2, Jg; dims=2))))
         I = findall(g .>= .-ε)
         C = Jg[I, :]
-        # Range-space step: Gauss–Newton over the equalities and Ĩ_ε
-        # (the paper's I* = Ĩ ∪ Î_ε, formula (4.5)).
-        ξC = isempty(h) ? zeros(n) : _gauss_newton(Jh, h)
-        if !isempty(I)
-            ξC .+= _gauss_newton(C, g[I])
-        end
+        # Range-space step: the *coupled* Gauss–Newton direction over the
+        # equalities and Ĩ_ε (the paper's I* = Ĩ ∪ Î_ε, formula (4.5)):
+        # ξ_C = DCᵀ (DC DCᵀ)⁺ C_Ĩ with DC = [Jh; C]. The coupling is what
+        # makes the merit identity ∇φ = αJ ξ_J + αC ξ_C exact (Lemma 4.1).
+        DC = _stack(Jh, C)
+        r = isempty(I) ? copy(h) : vcat(h, g[I])
+        ξC = (isempty(DC) || isempty(r)) ? zeros(n) : _gauss_newton(DC, r)
         ξC .+= _sd_range(m, x, sd)
         # Null-space step: the tangency set from the dual QP, then the
         # projection of ∇f onto its null space (formula (4.4)).
@@ -355,7 +376,6 @@ function optimize!(w::NullSpaceWorkspace)
         μfull[I] .= μI
         # The merit (Lemma 4.1): φ(x) = αJ J + ΛᵀC_Ĩ + (αC/2) C_Ĩᵀ S C_Ĩ with
         # S = (DC_Ĩ DC_Ĩᵀ)⁻¹ and Λ the dual-QP multipliers; ∇φ(x) = αJ ξJ + αC ξC.
-        DC = _stack(Jh, C)
         S = isempty(DC) ? zeros(0, 0) : pinv(DC * DC')
         Λvec = [λ; μI]
         CI_x = isempty(I) ? copy(h) : vcat(h, g[I])
@@ -492,10 +512,10 @@ function optimize!(w::NullSpaceWorkspace)
 
     convstate = ConvergenceState{Float64}(;
         Δx=iter == 0 ? Inf : norm(x .- x0r, Inf),
-        Δf=obj === nothing ? Inf : (iter == 0 ? Inf : abs(fx - obj(x0r))),
+        Δf=obj === nothing ? Inf : (iter == 0 ? Inf : abs(fx - obj(x0r)) * fscale),
         relΔf=Inf,
-        kkt_residual=obj === nothing ? viol : max(norm(ξJ, Inf), viol),
-        ipopt_residual=obj === nothing ? viol : max(norm(ξJ, Inf), viol),
+        kkt_residual=obj === nothing ? viol : max(norm(ξJ, Inf) * fscale, viol),
+        ipopt_residual=obj === nothing ? viol : max(norm(ξJ, Inf) * fscale, viol),
         infeas=viol,
         x_converged=status !== :max_iter,
         fabs_converged=status !== :max_iter,
@@ -507,11 +527,12 @@ function optimize!(w::NullSpaceWorkspace)
         converged=status === :converged,
     )
     w.state = (; W=copy(W), λ=copy(λ), μ=copy(μI), Λ=Λ)
+    fmin = obj === nothing ? 0.0 : fx * fscale
     gr = GenericResult(
         optimizer,
         copy(x0),
         mapz(copy(x)),
-        obj === nothing ? 0.0 : fx,
+        fmin,
         iter,
         maxiter_reached,
         tol,
@@ -520,10 +541,10 @@ function optimize!(w::NullSpaceWorkspace)
     )
     return NullSpaceResult(
         mapz(copy(x)),
-        obj === nothing ? 0.0 : fx,
+        fmin,
         gr,
         trajectory,
-        (λ, μfull, Λ),
+        (λ .* fscale, μfull .* fscale, Λ === nothing ? nothing : [L .* fscale for L in Λ]),
         copy(W),
         viol_history,
         flow_time,
@@ -536,7 +557,14 @@ function _eval_objective(obj::Nothing, x, fcalls)
 end
 
 function _eval_objective(obj, x, fcalls)
-    return _grad(z -> obj(z), x, fcalls)
+    # AD on the raw function (the FlattenedFunction): this hits Core's
+    # exact rrule/JuMP-evaluator paths; differentiating a closure
+    # `z -> obj(z)` would route through the unflattening and can return
+    # wrong gradients (ReverseDiff) for converted models.
+    v, J = NonconvexCore.value_jacobian(obj.f, x)
+    fcalls[] += 1
+    g = vec(Matrix(J))
+    return v * obj.multiple[], g .* obj.multiple[]
 end
 
 # Value-only evaluation of a collection of constraints (no Jacobians).

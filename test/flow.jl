@@ -19,9 +19,12 @@
     @test r.minimizer ≈ xstar atol = 1e-4
     @test abs(r.minimum - norm(xstar - c)^2) < 1e-5
     @test r.violation_history[end] <= 1e-4
-    # the equality multiplier is the KKT one: λ = 2(A A')⁻¹ A (c - x*)... at
-    # stationarity ∇f + A'λ = 0 → λ = -(A A')⁻¹ A ∇f.
-    @test length(r.multipliers[1]) == 1
+    # the equality multiplier is the KKT one: ∇f + Aᵀλ = 0 at the solution
+    # (regression test for the multiplier sign in the dual QP)
+    λ = r.multipliers[1]
+    @test length(λ) == 1
+    ∇f = 2 .* (r.minimizer .- c)
+    @test ∇f .+ A' .* λ ≈ zeros(3) atol = 1e-3
 
     # The same model converges with the Heun integrator and with a fixed Δt.
     r_heun = optimize(
