@@ -238,8 +238,20 @@ function _null_direction(∇f, A, C, ::Nothing, options, warm)
         W0 = warm === nothing ? nothing : warm.W
         d′, λ′, μ, W = project_feasible_direction(.-p, A, C; W0=W0)
     else
-        λ0 = warm === nothing ? nothing : warm.λ
-        μ0 = warm === nothing ? nothing : warm.μ
+        # The warm multipliers index the previous candidate set; reuse them
+        # only when the row counts match (the projected-gradient iteration
+        # re-converges from any point, so stale values are merely a worse
+        # starting point, not an error).
+        λ0 = if warm === nothing || length(warm.λ) != size(A, 1)
+            nothing
+        else
+            warm.λ
+        end
+        μ0 = if warm === nothing || length(warm.μ) != size(C, 1)
+            nothing
+        else
+            warm.μ
+        end
         d′, λ′, μ, W = project_feasible_direction_pg(
             .-p, A, C; λ0=λ0, μ0=μ0, maxit=options.dual_solver_iters
         )
@@ -475,8 +487,11 @@ function optimize!(w::NullSpaceWorkspace)
             t0 = min(options.Δt_init, info.Δt_cap)
             for kk in 1:options.max_step_trials
                 tt = t0 / 2^(kk - 1)
-                xt = step_with(x, d, tt)
-                if mer(xt) < φ
+                # The merit check uses the Euler trial point: the Lemma 4.1
+                # exact-descent property holds for the Euler direction, so
+                # the size selection is sound for every integrator; the
+                # Heun step then applies the selected size.
+                if mer(x .+ tt .* d) < φ
                     t = tt
                     break
                 end

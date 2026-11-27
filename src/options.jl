@@ -17,7 +17,12 @@ Options for [`NullSpaceAlg`](@ref):
   the constraints, so a step of order `1` is the natural scale.
 - `max_step_trials = 20`: the maximum number of step halvings per iteration.
 - `integrator = :euler`: the ODE integrator, `:euler` (forward Euler) or
-  `:heun` (second-order Heun).
+  `:heun` (second-order Heun). Note: the Heun *map* has slightly distorted
+  fixed points (the averaged direction, not the flow direction, vanishes
+  at its equilibria), so on stiff problems it may reach a near-optimal
+  point with a tiny violation without ever declaring convergence; the
+  step size is selected on the Euler trial, keeping the merit descent
+  exact. Euler is the paper's integrator and the recommended one.
 - `max_iter = 2000`: the maximum number of flow iterations.
 - `tol = nothing`: a `NonconvexCore.Tolerance`; defaults to
   `Tolerance()` (KKT tolerance `1e-5`, infeasibility tolerance `1e-5`).

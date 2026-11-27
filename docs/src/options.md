@@ -9,7 +9,9 @@
   and feasibility-driving steps. Along the flow, the constraint violation
   decays at least like `e^(-αC t)`; larger `αC` relative to `αJ` favors
   feasibility over objective progress. The defaults (`1`, `1`) are
-  appropriate for most problems.
+  appropriate for most problems; on badly scaled benchmarks (e.g. AC-OPF)
+  deviating from the balanced ratio can end at poor stationary points —
+  tune with care.
 - `Δt = :adaptive` (the default) uses the merit function of the paper's
   Lemma 4.1 — `φ(x) = αJ J(x) + ΛᵀC_Ĩ(x) + (αC/2) C_Ĩ(x)ᵀ S C_Ĩ(x)` with
   `S = (DC_Ĩ DC_Ĩᵀ)⁻¹` — halving the step up to `max_step_trials` times
