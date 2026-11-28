@@ -203,9 +203,15 @@ end
 
 # Gauss–Newton direction Jᵀ (J Jᵀ)⁺ r: the minimal-norm d with J d = r on
 # the reachable subspace (rank-safe; sparse via the Cholesky path of
-# `_solve_normal`).
-function _gauss_newton(J::AbstractMatrix, r::AbstractVector)
-    return J' * _solve_normal(J, r)
+# `_solve_normal`, or the blocked solver when provided).
+function _gauss_newton(J::AbstractMatrix, r::AbstractVector; bs=nothing)
+    if bs === nothing
+        return J' * _solve_normal(J, r)
+    end
+    m_eq = size(bs.Jh, 1)
+    C = J[(m_eq + 1):end, :]
+    z1, z2 = _blocked_solve(bs, C, r[1:m_eq], r[(m_eq + 1):end])
+    return J' * [z1; z2]
 end
 
 # The ℓ² norm of every row of a (possibly sparse) Jacobian.
@@ -251,19 +257,15 @@ end
 # range-space step ξ_C is the Gauss–Newton direction over all of Ĩ
 # (formula (3.7)), giving exponential feasibility decay. Returns
 # (ξJ, λ, μ, Λ, W) where the multipliers are those of the dual QP.
-function _null_direction(∇f, A, C, ::Nothing, options, warm)
+function _null_direction(∇f, A, C, ::Nothing, options, warm; bs=nothing)
     p = collect(float.(∇f))
     # The solver projects -∇f onto the cone {d : A d = 0, C d ≤ 0}:
     # ‖-∇f - Aᵀλ′ - Cᵀμ′‖² = ‖∇f + Aᵀλ′ + Cᵀμ′‖² (the norm is even), so
     # λ′ and μ′ ARE the paper's dual-QP multipliers and ξ_J = -d′.
     if options.dual_solver === :activeset
         W0 = warm === nothing ? nothing : warm.W
-        d′, λ′, μ, W = project_feasible_direction(.-p, A, C; W0=W0)
+        d′, λ′, μ, W = project_feasible_direction(.-p, A, C; W0=W0, bs=bs)
     else
-        # The warm multipliers index the previous candidate set; reuse them
-        # only when the row counts match (the projected-gradient iteration
-        # re-converges from any point, so stale values are merely a worse
-        # starting point, not an error).
         λ0 = if warm === nothing || length(warm.λ) != size(A, 1)
             nothing
         else
@@ -278,15 +280,22 @@ function _null_direction(∇f, A, C, ::Nothing, options, warm)
             .-p, A, C; λ0=λ0, μ0=μ0, maxit=options.dual_solver_iters
         )
     end
-    ξJ = _null_space_projection(p, A, C[W, :])
+    ξJ = _null_space_projection(p, A, C[W, :]; bs=bs)
     return ξJ, λ′, μ, nothing, W
 end
 
 # The projection of p onto {d : M d = 0}: p - Mᵀ(M Mᵀ)⁺ M p (rank-safe).
-function _null_space_projection(p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix)
+function _null_space_projection(
+    p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix; bs=nothing
+)
     M = _stack(A, C)
     isempty(M) && return copy(float.(p))
-    ν = _solve_normal(M, M * collect(float.(p)))
+    ν = if bs === nothing
+        _solve_normal(M, M * collect(float.(p)))
+    else
+        z1, z2 = _blocked_solve(bs, C, A * collect(float.(p)), C * collect(float.(p)))
+        [z1; z2]
+    end
     return collect(float.(p)) .- M' * ν
 end
 
@@ -442,6 +451,9 @@ function optimize!(w::NullSpaceWorkspace)
         g = vcat(g, gb)
         Jg = vcat(Jg, Jb)
         g, Jg, kept_g = _screen_rows(g, Jg)
+        # The blocked solver for the equality block (factorized once per
+        # direction evaluation; large models only).
+        bs = jstate === nothing ? nothing : BlockedSolver(Jh)
         # Non-finite model data (values or Jacobian) at this point: no
         # valid direction exists, and the sparse KKT solves would crash on
         # NaN. Return a zero direction with an infinite violation so the
@@ -475,7 +487,7 @@ function optimize!(w::NullSpaceWorkspace)
         # makes the merit identity ∇φ = αJ ξ_J + αC ξ_C exact (Lemma 4.1).
         DC = _stack(Jh, C)
         r = isempty(I) ? copy(h) : vcat(h, g[I])
-        ξC = (isempty(DC) || isempty(r)) ? zeros(n) : _gauss_newton(DC, r)
+        ξC = (isempty(DC) || isempty(r)) ? zeros(n) : _gauss_newton(DC, r; bs=bs)
         ξC .+= _sd_range(m, x, sd)
         # Null-space step: the tangency set from the dual QP, then the
         # projection of ∇f onto its null space (formula (4.4)).
@@ -488,7 +500,7 @@ function optimize!(w::NullSpaceWorkspace)
             W = Int[]
         else
             cand = _candidate_sd(sd, options)
-            ξJ, λ, μI, Λ, W = _null_direction(∇f, Jh, C, cand, options, warm)
+            ξJ, λ, μI, Λ, W = _null_direction(∇f, Jh, C, cand, options, warm; bs=bs)
         end
         d = .-options.αJ .* ξJ .- options.αC .* ξC
         Δt_cap = min(
@@ -504,7 +516,7 @@ function optimize!(w::NullSpaceWorkspace)
         # S = (DC_Ĩ DC_Ĩᵀ)⁻¹ and Λ the dual-QP multipliers; ∇φ(x) = αJ ξJ + αC ξC.
         # The S-application is factorized once (sparse Cholesky) and reused
         # by the merit evaluations, so no dense normal matrix is formed.
-        applyS = _merit_S(DC)
+        applyS = _merit_S(DC; bs=bs)
         Λvec = [λ; μI]
         CI_x = isempty(I) ? copy(h) : vcat(h, g[I])
         Λfull = _pad_sd_multipliers(sd, cand, Λ)
@@ -802,9 +814,17 @@ _sd_step_cap(sd, d, tol) = Inf
 # ridge-regularized normal equations (the paper's Remark 3.9 path), so no
 # dense normal matrix is ever formed; the factor is built once per
 # iterate and reused by the merit evaluations.
-function _merit_S(DC::AbstractMatrix)
+function _merit_S(DC::AbstractMatrix; bs=nothing)
     if isempty(DC)
         return v -> v
+    elseif bs !== nothing
+        C = DC[(size(bs.Jh, 1) + 1):end, :]
+        return v -> begin
+            v1 = v[1:size(bs.Jh, 1)]
+            v2 = v[(size(bs.Jh, 1) + 1):end]
+            z1, z2 = _blocked_solve(bs, C, v1, v2)
+            [z1; z2]
+        end
     elseif DC isa SparseMatrixCSC
         return v -> _solve_normal(DC, v)
     else

@@ -20,7 +20,7 @@
 # ν = (M Mᵀ)⁺ (M p). Returns (d, λ, μ_W) splitting ν into the equality and
 # working-set parts.
 function _eq_projection(
-    p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix, W::Vector{Int}
+    p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix, W::Vector{Int}; bs=nothing
 )
     m_eq = size(A, 1)
     M = if m_eq == 0
@@ -33,7 +33,13 @@ function _eq_projection(
     if isempty(M)
         return copy(p), zeros(m_eq), zeros(0)
     end
-    ν = _solve_normal(M, M * p)
+    ν = if bs === nothing
+        _solve_normal(M, M * p)
+    else
+        CW = C[W, :]
+        z1, z2 = _blocked_solve(bs, CW, A * p, CW * p)
+        [z1; z2]
+    end
     d = p .- M' * ν
     return d, ν[1:m_eq], ν[(m_eq + 1):end]
 end
@@ -63,6 +69,56 @@ function _solve_normal(M::SparseMatrixCSC, y::AbstractVector)
     return .-z
 end
 
+# ------------------------------------------------------------------
+# The blocked normal-equation solver for large models: the stacked
+# matrices are [Jh; C] with the equality Jacobian Jh fixed across a
+# direction evaluation (the coupled Gauss–Newton step, the null-space
+# projection and every dual-QP working set share it). The big equality
+# block Jh Jhᵀ + λI is factorized once (its fill is the network
+# structure, which a sparse Cholesky handles); the small candidate block
+# is eliminated densely through the Schur complement. This avoids the
+# fill-in explosion of factorizing the full stacked system.
+# ------------------------------------------------------------------
+
+struct BlockedSolver{F}
+    F::F                  # the sparse Cholesky of Jh Jhᵀ + λI
+    Jh::SparseMatrixCSC   # the equality Jacobian
+    λ::Float64
+end
+
+function BlockedSolver(Jh::SparseMatrixCSC)
+    d = sum(abs2, Jh; dims=2)
+    λ = 1e-12 * max(maximum(d; init=0.0), 1.0)
+    F = cholesky(Symmetric(Jh * Jh' + λ * sparse(I, size(Jh, 1), size(Jh, 1))))
+    return BlockedSolver(F, Jh, λ)
+end
+
+# Solve (M Mᵀ + λI) ν = y for M = [Jh; C] (block elimination): with
+# A = Jh Jhᵀ + λI, B = Jh Cᵀ, D = C Cᵀ + λI,
+#   z₂ = S⁻¹ (y₂ - C (Jhᵀ A⁻¹ y₁)),  S = C (Jhᵀ A⁻¹ Jh) Cᵀ + λI
+#   z₁ = A⁻¹ y₁ - A⁻¹ (Jh (Cᵀ z₂))
+# Returns (z₁, z₂).
+function _blocked_solve(
+    bs::BlockedSolver, C::AbstractMatrix, y1::AbstractVector, y2::AbstractVector
+)
+    Jh = bs.Jh
+    t1 = bs.F \ y1
+    Gy1 = Jh' * t1
+    m = size(C, 1)
+    # S = D - Bᵀ A⁻¹ B = C Cᵀ + λI - C (Jhᵀ A⁻¹ Jh) Cᵀ
+    S = Matrix{Float64}(C * C')
+    for j in 1:m
+        wj = Jh' * (bs.F \ (Jh * Vector(C[j, :])))
+        for i in 1:m
+            S[i, j] -= dot(C[i, :], wj)
+        end
+    end
+    S[diagind(S)] .+= bs.λ
+    z2 = S \ (y2 .- C * Gy1)
+    z1 = t1 .- bs.F \ (Jh * (C' * z2))
+    return z1, z2
+end
+
 # The row of C d violating C d ≤ 0 the most (or nothing).
 function _most_violated(Cd::AbstractVector, tol::Real)
     idx = findall(>(tol), Cd)
@@ -81,7 +137,12 @@ on the working set `W`, `A d = 0` and `C d ≤ 0` up to `tol`. `W0` (an
 iterable of row indices) warm-starts the working set.
 """
 function project_feasible_direction(
-    p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix; W0=nothing, tol=1e-10
+    p::AbstractVector,
+    A::AbstractMatrix,
+    C::AbstractMatrix;
+    W0=nothing,
+    tol=1e-10,
+    bs=nothing,
 )
     p = collect(float.(p))
     m = size(C, 1)
@@ -97,14 +158,14 @@ function project_feasible_direction(
     else
         filter!(w -> 1 <= w <= m, unique!(sort!(Int[W0...])))
     end
-    d, λ, μW = _eq_projection(p, A, C, W)
+    d, λ, μW = _eq_projection(p, A, C, W; bs=bs)
     maxiter = max(10 * (m + m_eq) + 20, 100)
     for _ in 1:maxiter
         if !isempty(W)
             j = argmin(μW)
             if μW[j] < -tol
                 deleteat!(W, j)
-                d, λ, μW = _eq_projection(p, A, C, W)
+                d, λ, μW = _eq_projection(p, A, C, W; bs=bs)
                 continue
             end
         end
@@ -116,7 +177,7 @@ function project_feasible_direction(
         i in W && break
         push!(W, i)
         sort!(W)
-        d, λ, μW = _eq_projection(p, A, C, W)
+        d, λ, μW = _eq_projection(p, A, C, W; bs=bs)
     end
     μ = zeros(m)
     μ[W] .= μW
