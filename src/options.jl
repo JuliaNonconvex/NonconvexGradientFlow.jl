@@ -72,6 +72,12 @@ Options for [`NullSpaceAlg`](@ref):
   Gauss–Newton direction (always toward feasibility) is never capped, so
   the exponential feasibility decay is preserved in the tail. `Inf`
   disables the cap.
+- `tail_Δt = 0.05`: when the adaptive (merit-based) step selection
+  *stalls* (the violation stops improving for 50 consecutive steps — the
+  boundary-layer stall of large problems), the flow switches to the
+  paper's fixed small-step discretization with step `tail_Δt`, which keeps
+  the feasibility decaying geometrically near the solution.
+  `tail_Δt = nothing` keeps the adaptive selection throughout.
 - `keep_all = false`: when `true`, the full trajectory (iterate, objective
   value and violation) is stored in the [`NullSpaceResult`](@ref).
 """
@@ -92,6 +98,7 @@ mutable struct NullSpaceOptions
     dual_solver_iters::Int
     objective_scale::Symbol
     step_safety::Float64
+    tail_Δt::Union{Nothing,Float64}
     keep_all::Bool
 end
 
@@ -112,6 +119,7 @@ function NullSpaceOptions(;
     dual_solver_iters=2000,
     objective_scale=:auto,
     step_safety=0.5,
+    tail_Δt=0.05,
     keep_all=false,
 )
     αJ > 0 || throw(ArgumentError("αJ must be positive"))
@@ -127,6 +135,8 @@ function NullSpaceOptions(;
     objective_scale in (:auto, :none) ||
         throw(ArgumentError("objective_scale must be :auto or :none"))
     step_safety > 0 || throw(ArgumentError("step_safety must be positive"))
+    (tail_Δt === nothing || (tail_Δt isa Real && tail_Δt > 0)) ||
+        throw(ArgumentError("tail_Δt must be nothing or a positive number"))
     max_iter >= 0 || throw(ArgumentError("max_iter must be non-negative"))
     max_step_trials >= 1 || throw(ArgumentError("max_step_trials must be positive"))
     multiplier_tol > 0 || throw(ArgumentError("multiplier_tol must be positive"))
@@ -148,6 +158,7 @@ function NullSpaceOptions(;
         dual_solver_iters,
         objective_scale,
         Float64(step_safety),
+        tail_Δt === nothing ? nothing : Float64(tail_Δt),
         keep_all,
     )
 end

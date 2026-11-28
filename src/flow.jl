@@ -419,6 +419,8 @@ function optimize!(w::NullSpaceWorkspace)
     # plus the merit function of the paper's Lemma 4.1 whose gradient at x
     # equals αJ ξJ + αC ξC.
     warm = w.state
+    tail_mode = Ref(false)      # the fixed-step tail regime (stall-triggered)
+    stall_count = Ref(0)
     function dirfun(x)
         fx, ∇f = if jstate === nothing
             _eval_objective(obj, x, fcalls)
@@ -440,6 +442,26 @@ function optimize!(w::NullSpaceWorkspace)
         g = vcat(g, gb)
         Jg = vcat(Jg, Jb)
         g, Jg, kept_g = _screen_rows(g, Jg)
+        # Non-finite model data (values or Jacobian) at this point: no
+        # valid direction exists, and the sparse KKT solves would crash on
+        # NaN. Return a zero direction with an infinite violation so the
+        # step selection stalls gracefully.
+        if !(all(isfinite, h) && all(isfinite, g) && all(isfinite, Jh) && all(isfinite, Jg))
+            return (
+                d=zeros(n),
+                ξJ=zeros(n),
+                viol=Inf,
+                fx=NaN,
+                λ=Float64[],
+                μI=Float64[],
+                μfull=zeros(length(g)),
+                Λ=nothing,
+                W=Int[],
+                φ=NaN,
+                mer=(x -> NaN),
+                Δt_cap=0.0,
+            )
+        end
         sd = _sd_blocks(m, x, fcalls, options)
         viol = _violation(h, g, _sd_violation(m, x, sd))
         # Ĩ_ε: the constraints felt from a short distance (paper §4.1),
@@ -579,6 +601,13 @@ function optimize!(w::NullSpaceWorkspace)
 
     for k in 1:options.max_iter
         info = dirfun(x)
+        if !isfinite(info.viol)
+            # The model evaluates non-finitely at the current iterate:
+            # no valid direction exists.
+            status = :stalled
+            maxiter_reached = false
+            break
+        end
         d = info.d
         ξJ = info.ξJ
         viol = info.viol
@@ -606,7 +635,7 @@ function optimize!(w::NullSpaceWorkspace)
             break
         end
 
-        Δt = if options.Δt === :adaptive
+        Δt = if options.Δt === :adaptive && !tail_mode[]
             t = 0.0
             t0 = min(options.Δt_init, info.Δt_cap)
             for kk in 1:options.max_step_trials
@@ -621,15 +650,46 @@ function optimize!(w::NullSpaceWorkspace)
                 end
             end
             t == 0.0 ? t0 / 2^(options.max_step_trials - 1) : t
+        elseif options.Δt === :adaptive
+            # The tail regime (engaged when the adaptive selection stalls
+            # in the boundary layer): the paper's fixed small-step
+            # discretization — a small fixed step keeps the feasibility
+            # dynamics decaying geometrically near the solution.
+            Float64(options.tail_Δt)
         else
             Float64(options.Δt)
         end
+        # NaN safety: an unguarded trajectory (e.g. the fixed-step mode)
+        # can reach a state where the model evaluates non-finitely; halve
+        # the step until the trial point is finite (otherwise the sparse
+        # KKT solves crash on NaN).
         x_new = step_with(x, d, Δt)
         f_new, viol_new = final_eval(x_new)
+        if !(isfinite(f_new) && isfinite(viol_new))
+            while !(isfinite(f_new) && isfinite(viol_new)) && Δt > 1e-14
+                Δt /= 2
+                x_new = step_with(x, d, Δt)
+                f_new, viol_new = final_eval(x_new)
+            end
+        end
         flow_time += Δt
         iter = k
 
         Δx = norm(x_new .- x, Inf)
+        # Stall detection: when the adaptive step selection makes
+        # essentially no progress on the violation for a stretch while it
+        # is still well above the infeasibility tolerance (the
+        # boundary-layer stall of large problems), engage the fixed
+        # small-step tail regime. A slow but progressing crawl is left to
+        # the adaptive mode.
+        if options.Δt === :adaptive && !tail_mode[] && options.tail_Δt !== nothing
+            if viol > 10 * tol.infeas && viol_new >= viol * 0.9999
+                stall_count[] += 1
+            else
+                stall_count[] = 0
+            end
+            stall_count[] >= 200 && (tail_mode[] = true)
+        end
         push!(viol_history, viol_new)
         options.keep_all && push!(trajectory, (copy(x_new), f_new, viol_new))
         callback(copy(x_new))
@@ -746,11 +806,7 @@ function _merit_S(DC::AbstractMatrix)
     if isempty(DC)
         return v -> v
     elseif DC isa SparseMatrixCSC
-        m = size(DC, 1)
-        d = _row_norms(DC) .^ 2
-        λ = 1e-12 * max(maximum(d; init=0.0), 1.0)
-        F = cholesky(Symmetric(DC * DC' + λ * sparse(I, m, m)))
-        return v -> F \ v
+        return v -> _solve_normal(DC, v)
     else
         S = pinv(DC * DC')
         return v -> S * v
