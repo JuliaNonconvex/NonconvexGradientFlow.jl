@@ -49,7 +49,10 @@ end
 function _solve_normal(M::SparseMatrixCSC, y::AbstractVector)
     m = size(M, 1)
     d = sum(abs2, M; dims=2)
-    λ = 1e-10 * max(maximum(d; init=0.0), 1.0)
+    # The ridge must stay far below the convergence tolerances: relative
+    # to the largest normal-equation diagonal (a too-large ridge leaves a
+    # residual M·ν - y of the ridge scale, freezing the tail).
+    λ = 1e-12 * max(maximum(d; init=0.0), 1.0)
     F = cholesky(Symmetric(M * M' + λ * sparse(I, m, m)))
     return F \ y
 end

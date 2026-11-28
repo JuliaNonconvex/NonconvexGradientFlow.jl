@@ -748,7 +748,7 @@ function _merit_S(DC::AbstractMatrix)
     elseif DC isa SparseMatrixCSC
         m = size(DC, 1)
         d = _row_norms(DC) .^ 2
-        λ = 1e-10 * max(maximum(d; init=0.0), 1.0)
+        λ = 1e-12 * max(maximum(d; init=0.0), 1.0)
         F = cholesky(Symmetric(DC * DC' + λ * sparse(I, m, m)))
         return v -> F \ v
     else
