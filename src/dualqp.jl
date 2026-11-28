@@ -20,7 +20,7 @@
 # ν = (M Mᵀ)⁺ (M p). Returns (d, λ, μ_W) splitting ν into the equality and
 # working-set parts.
 function _eq_projection(
-    p::AbstractVector, A::Matrix{Float64}, C::Matrix{Float64}, W::Vector{Int}
+    p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix, W::Vector{Int}
 )
     m_eq = size(A, 1)
     M = if m_eq == 0
@@ -38,10 +38,20 @@ function _eq_projection(
     return d, ν[1:m_eq], ν[(m_eq + 1):end]
 end
 
-# Least-squares solution of M Mᵀ ν = y (consistent whenever y ∈ range(M));
-# rank-safe via the pseudo-inverse.
+# Least-squares solution of M Mᵀ ν = y (consistent whenever y ∈ range(M)).
+# Dense: rank-safe via the pseudo-inverse. Sparse: the paper's Remark 3.9
+# path — a Cholesky factorization of the ridge-regularized normal
+# equations, so no dense normal matrix is ever formed.
 function _solve_normal(M::AbstractMatrix, y::AbstractVector)
     return pinv(M * M') * y
+end
+
+function _solve_normal(M::SparseMatrixCSC, y::AbstractVector)
+    m = size(M, 1)
+    d = sum(abs2, M; dims=2)
+    λ = 1e-10 * max(maximum(d; init=0.0), 1.0)
+    F = cholesky(Symmetric(M * M' + λ * sparse(I, m, m)))
+    return F \ y
 end
 
 # The row of C d violating C d ≤ 0 the most (or nothing).
@@ -65,8 +75,6 @@ function project_feasible_direction(
     p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix; W0=nothing, tol=1e-10
 )
     p = collect(float.(p))
-    A = Matrix{Float64}(A)
-    C = Matrix{Float64}(C)
     m = size(C, 1)
     m_eq = size(A, 1)
     if m == 0 && m_eq == 0
@@ -137,8 +145,6 @@ function project_feasible_direction_pg(
     tol=1e-10,
 )
     p = collect(float.(p))
-    A = Matrix{Float64}(A)
-    C = Matrix{Float64}(C)
     m_eq = size(A, 1)
     m_in = size(C, 1)
     λ = λ0 === nothing ? zeros(m_eq) : collect(float.(λ0))

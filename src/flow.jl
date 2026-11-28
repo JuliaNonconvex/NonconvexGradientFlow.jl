@@ -176,21 +176,24 @@ function _box_rows(m::VecModel, x::AbstractVector)
     l = m.box_min
     u = m.box_max
     g = Float64[]
-    J = Matrix{Float64}(undef, 0, n)
+    rows = Int[]
+    cols = Int[]
+    vals = Float64[]
     for i in 1:n
         if isfinite(l[i])
             push!(g, l[i] - x[i])
-            e = zeros(n)
-            e[i] = -1.0
-            J = vcat(J, e')
+            push!(rows, length(g))
+            push!(cols, i)
+            push!(vals, -1.0)
         end
         if isfinite(u[i])
             push!(g, x[i] - u[i])
-            e = zeros(n)
-            e[i] = 1.0
-            J = vcat(J, e')
+            push!(rows, length(g))
+            push!(cols, i)
+            push!(vals, 1.0)
         end
     end
+    J = sparse(rows, cols, vals, length(g), n)
     return g, J
 end
 
@@ -199,10 +202,28 @@ end
 # ------------------------------------------------------------------
 
 # Gauss–Newton direction Jᵀ (J Jᵀ)⁺ r: the minimal-norm d with J d = r on
-# the reachable subspace (rank-safe).
-function _gauss_newton(J::Matrix{Float64}, r::AbstractVector)
-    JJ = J * J'
-    return J' * (pinv(JJ) * r)
+# the reachable subspace (rank-safe; sparse via the Cholesky path of
+# `_solve_normal`).
+function _gauss_newton(J::AbstractMatrix, r::AbstractVector)
+    return J' * _solve_normal(J, r)
+end
+
+# The ℓ² norm of every row of a (possibly sparse) Jacobian.
+function _row_norms(J::Matrix)
+    return vec(sqrt.(sum(abs2, J; dims=2)))
+end
+
+function _row_norms(J::SparseMatrixCSC)
+    m = size(J, 1)
+    r = zeros(m)
+    nz = nonzeros(J)
+    rv = rowvals(J)
+    @inbounds for j in 1:size(J, 2)
+        for k in nzrange(J, j)
+            r[rv[k]] += abs2(nz[k])
+        end
+    end
+    return sqrt.(r)
 end
 
 # Drop the rows of (value, Jacobian) with a numerically zero Jacobian row:
@@ -211,11 +232,12 @@ end
 # nullspace-transform mapper). A row is kept iff its norm is at least
 # `tol` times the largest row norm (and at least `tol` absolutely).
 # Returns `(values, J, keep)` with `keep` the row mask.
-function _screen_rows(values::AbstractVector, J::Matrix{Float64}; tol=1e-12)
+function _screen_rows(values::AbstractVector, J::AbstractMatrix; tol=1e-12)
     m = size(J, 1)
     m == 0 && return values, J, trues(0)
-    scale = maximum(i -> norm(@view J[i, :]), 1:m; init=0.0)
-    keep = [norm(@view J[i, :]) >= tol * max(1.0, scale) for i in 1:m]
+    rn = _row_norms(J)
+    scale = maximum(rn; init=0.0)
+    keep = rn .>= tol * max(1.0, scale)
     all(keep) && return values, J, keep
     return values[keep], J[keep, :], keep
 end
@@ -262,13 +284,13 @@ end
 
 # The projection of p onto {d : M d = 0}: p - Mᵀ(M Mᵀ)⁺ M p (rank-safe).
 function _null_space_projection(p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix)
-    M = _stack(Matrix{Float64}(A), Matrix{Float64}(C))
+    M = _stack(A, C)
     isempty(M) && return copy(float.(p))
     ν = _solve_normal(M, M * collect(float.(p)))
     return collect(float.(p)) .- M' * ν
 end
 
-function _stack(A::Matrix{Float64}, C::Matrix{Float64})
+function _stack(A::AbstractMatrix, C::AbstractMatrix)
     return size(A, 1) == 0 ? C : (size(C, 1) == 0 ? A : vcat(A, C))
 end
 
@@ -327,8 +349,17 @@ function optimize!(w::NullSpaceWorkspace)
     # s = max(1, ‖∇J(x0)‖∞); the result is mapped back below.
     fscale = 1.0
     if options.objective_scale === :auto && obj !== nothing
-        _, g0 = _eval_objective(obj, x, fcalls)
-        fscale = max(norm(g0, Inf), 1.0)
+        # The objective's scale. For a quadratic objective the curvature is
+        # the right measure: it bounds the gradient by the deviation, so a
+        # single static scale normalizes the whole trajectory (the gradient
+        # and value at the flat start can sit exactly at a cost center and
+        # underestimate the scale, as in AC-OPF). A finite-difference
+        # curvature estimate at a perturbed point backs the direct measures.
+        fx0, g0 = _eval_objective(obj, x, fcalls)
+        δ = 1e-4 * max(1.0, norm(x, Inf))
+        u = ones(n) ./ sqrt(n)
+        _, gp = _eval_objective(obj, x .+ δ .* u, fcalls)
+        fscale = max(norm(g0, Inf), abs(fx0), norm(gp .- g0, Inf) / δ, 1.0)
         if fscale > 1.0
             obj0 = obj
             obj = Objective(x -> obj0(x) / fscale, obj0.multiple, obj0.flags)
@@ -374,13 +405,13 @@ function optimize!(w::NullSpaceWorkspace)
         return v * k, jstate.grad .* k
     end
 
-    # The full constraint value vector and dense Jacobian (inequality rows
-    # first), each in one evaluator call.
+    # The full constraint value vector and Jacobian (inequality rows
+    # first), each in one evaluator call; the Jacobian stays sparse.
     function _jump_constraints(x, fcalls)
         NonconvexCore.jump_constraint_values!(jstate.m, jstate.gbuf, x)
         NonconvexCore.jump_jacobian!(jstate.m, jstate.jvals, x)
         fcalls[] += 2
-        J = Matrix(sparse(jstate.rows, jstate.cols, jstate.jvals, jstate.nrows, n))
+        J = sparse(jstate.rows, jstate.cols, jstate.jvals, jstate.nrows, n)
         return copy(jstate.gbuf), J
     end
 
@@ -401,8 +432,7 @@ function optimize!(w::NullSpaceWorkspace)
         else
             gv, J = _jump_constraints(x, fcalls)
             gv[(jstate.n9 + 1):end],
-            J[(jstate.n9 + 1):end, :],
-            gv[1:jstate.n9],
+            J[(jstate.n9 + 1):end, :], gv[1:jstate.n9],
             J[1:jstate.n9, :]
         end
         h, Jh, kept_eq = _screen_rows(h, Jh)
@@ -414,7 +444,7 @@ function optimize!(w::NullSpaceWorkspace)
         viol = _violation(h, g, _sd_violation(m, x, sd))
         # Ĩ_ε: the constraints felt from a short distance (paper §4.1),
         # ε_i = tangency_tol * max(1, ‖∇g_i‖).
-        ε = options.tangency_tol .* max.(1.0, vec(sqrt.(sum(abs2, Jg; dims=2))))
+        ε = options.tangency_tol .* max.(1.0, _row_norms(Jg))
         I = findall(g .>= .-ε)
         C = Jg[I, :]
         # Range-space step: the *coupled* Gauss–Newton direction over the
@@ -439,7 +469,10 @@ function optimize!(w::NullSpaceWorkspace)
             ξJ, λ, μI, Λ, W = _null_direction(∇f, Jh, C, cand, options, warm)
         end
         d = .-options.αJ .* ξJ .- options.αC .* ξC
-        Δt_cap = _sd_step_cap(sd, d, tol)
+        Δt_cap = min(
+            _sd_step_cap(sd, d, tol),
+            _scalar_step_cap(h, Jh, g, Jg, I, d, tol; θ=options.step_safety),
+        )
         # The full-length inequality multipliers (zeros on the inactive
         # outputs) for the result; μI is the QP-level vector (length |I|)
         # used for warm starts.
@@ -447,7 +480,9 @@ function optimize!(w::NullSpaceWorkspace)
         μfull[I] .= μI
         # The merit (Lemma 4.1): φ(x) = αJ J + ΛᵀC_Ĩ + (αC/2) C_Ĩᵀ S C_Ĩ with
         # S = (DC_Ĩ DC_Ĩᵀ)⁻¹ and Λ the dual-QP multipliers; ∇φ(x) = αJ ξJ + αC ξC.
-        S = isempty(DC) ? zeros(0, 0) : pinv(DC * DC')
+        # The S-application is factorized once (sparse Cholesky) and reused
+        # by the merit evaluations, so no dense normal matrix is formed.
+        applyS = _merit_S(DC)
         Λvec = [λ; μI]
         CI_x = isempty(I) ? copy(h) : vcat(h, g[I])
         Λfull = _pad_sd_multipliers(sd, cand, Λ)
@@ -455,7 +490,7 @@ function optimize!(w::NullSpaceWorkspace)
         φ =
             options.αJ * fx +
             dot(Λvec, CI_x) +
-            (options.αC / 2) * dot(CI_x, S * CI_x) +
+            (options.αC / 2) * dot(CI_x, applyS(CI_x)) +
             sdlin +
             (options.αC / 2) * sdquad
         mer = function (xt)
@@ -475,7 +510,7 @@ function optimize!(w::NullSpaceWorkspace)
             sl, sq = _sd_merit_terms(m, xt, Λfull)
             return options.αJ * fxt +
                    dot(Λvec, CIt) +
-                   (options.αC / 2) * dot(CIt, S * CIt) +
+                   (options.αC / 2) * dot(CIt, applyS(CIt)) +
                    sl +
                    (options.αC / 2) * sq
         end
@@ -701,6 +736,50 @@ _sd_merit_terms(m, x, ::Nothing) = (0.0, 0.0)
 # Gauss–Newton pull when the step is too large (a discrete 2-cycle), so
 # the step is limited to keep the feasibility dynamics stable.
 _sd_step_cap(sd, d, tol) = Inf
+
+# The S-application of the merit's quadratic term: v ↦ (DC DCᵀ)⁺ v.
+# Dense: the pseudo-inverse. Sparse: a Cholesky factor of the
+# ridge-regularized normal equations (the paper's Remark 3.9 path), so no
+# dense normal matrix is ever formed; the factor is built once per
+# iterate and reused by the merit evaluations.
+function _merit_S(DC::AbstractMatrix)
+    if isempty(DC)
+        return v -> v
+    elseif DC isa SparseMatrixCSC
+        m = size(DC, 1)
+        d = _row_norms(DC) .^ 2
+        λ = 1e-10 * max(maximum(d; init=0.0), 1.0)
+        F = cholesky(Symmetric(DC * DC' + λ * sparse(I, m, m)))
+        return v -> F \ v
+    else
+        S = pinv(DC * DC')
+        return v -> S * v
+    end
+end
+
+# The step-size cap imposed by the scalar constraints: a step may move a
+# constraint away from feasibility (a violated output growing, or a
+# feasible output heading toward the boundary) by at most a fraction θ of
+# its violation scale (floor: a tenth of the infeasibility tolerance) —
+# the discrete analogue of the paper's small-step descent guarantee. The
+# Gauss–Newton direction, which moves every output *toward* feasibility,
+# is never capped, so the exponential feasibility decay is preserved in
+# the tail; only the cross-terms (the null-space step pushing against the
+# constraints) are limited.
+function _scalar_step_cap(h, Jh, g, Jg, I, d, tol; θ=0.5)
+    cap = Inf
+    for i in eachindex(h)
+        r = dot(Jh[i, :], d)
+        h[i] * r > 0 || continue
+        cap = min(cap, θ * max(abs(h[i]), 0.1 * tol.infeas) / abs(r))
+    end
+    for i in I
+        r = dot(Jg[i, :], d)
+        g[i] * r > 0 || continue
+        cap = min(cap, θ * max(abs(g[i]), 0.1 * tol.infeas) / abs(r))
+    end
+    return cap
+end
 
 # Pad the per-candidate conic multipliers into one matrix per semidefinite
 # constraint (zeros for the blocks outside the tangency set).

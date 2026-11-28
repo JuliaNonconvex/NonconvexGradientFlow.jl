@@ -59,10 +59,19 @@ Options for [`NullSpaceAlg`](@ref):
   the *constraints* but not of the objective, so badly scaled objectives
   (e.g. AC-OPF cost functions with gradients of magnitude ~1e3-1e6)
   destabilize the flow. `:auto` minimizes `J / s` with
-  `s = max(1, ‖∇J(x₀)‖∞)` (the reported minimum and the multipliers are
+  `s = max(1, ‖∇J(x₀)‖∞, |J(x₀)|, curvature)` (a finite-difference
+  curvature estimate bounds the gradient by the deviation, covering
+  flat-start quadratic costs; the reported minimum and the multipliers are
   mapped back to the original objective; the `tol` tolerances are
   interpreted in the scaled space, like Ipopt's scaling); `:none` disables
   the scaling.
+- `step_safety = 0.5`: the fraction of a constraint's violation scale
+  that one step may move it *away from feasibility* by (a violated output
+  growing, or a feasible output heading toward the boundary) — a discrete
+  safeguard against overshooting inactive constraints into violation. The
+  Gauss–Newton direction (always toward feasibility) is never capped, so
+  the exponential feasibility decay is preserved in the tail. `Inf`
+  disables the cap.
 - `keep_all = false`: when `true`, the full trajectory (iterate, objective
   value and violation) is stored in the [`NullSpaceResult`](@ref).
 """
@@ -82,6 +91,7 @@ mutable struct NullSpaceOptions
     dual_solver::Symbol
     dual_solver_iters::Int
     objective_scale::Symbol
+    step_safety::Float64
     keep_all::Bool
 end
 
@@ -101,6 +111,7 @@ function NullSpaceOptions(;
     dual_solver=:activeset,
     dual_solver_iters=2000,
     objective_scale=:auto,
+    step_safety=0.5,
     keep_all=false,
 )
     αJ > 0 || throw(ArgumentError("αJ must be positive"))
@@ -115,6 +126,7 @@ function NullSpaceOptions(;
         throw(ArgumentError("dual_solver must be :activeset or :projected"))
     objective_scale in (:auto, :none) ||
         throw(ArgumentError("objective_scale must be :auto or :none"))
+    step_safety > 0 || throw(ArgumentError("step_safety must be positive"))
     max_iter >= 0 || throw(ArgumentError("max_iter must be non-negative"))
     max_step_trials >= 1 || throw(ArgumentError("max_step_trials must be positive"))
     multiplier_tol > 0 || throw(ArgumentError("multiplier_tol must be positive"))
@@ -135,6 +147,7 @@ function NullSpaceOptions(;
         dual_solver,
         dual_solver_iters,
         objective_scale,
+        Float64(step_safety),
         keep_all,
     )
 end
