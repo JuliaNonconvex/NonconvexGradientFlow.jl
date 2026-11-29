@@ -837,8 +837,7 @@ function _merit_S(DC::AbstractMatrix; bs=nothing)
         R = Matrix(F.R)
         r1 = R[1:m, 1:m]
         dmax = maximum(abs, diag(r1); init=1.0)
-        healthy = size(DC, 2) >= m &&
-                  all(i -> abs(r1[i, i]) > 1e-12 * max(dmax, 1.0), 1:m)
+        healthy = size(DC, 2) >= m && all(i -> abs(r1[i, i]) > 1e-12 * max(dmax, 1.0), 1:m)
         if healthy
             return v -> r1 \ (r1' \ v)
         else
