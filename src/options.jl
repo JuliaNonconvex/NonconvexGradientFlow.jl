@@ -87,10 +87,11 @@ Options for [`NullSpaceAlg`](@ref):
   cap throttles the gross-infeasibility repair rather than protecting
   the boundary.
 - `tail_Δt = 0.05`: when the adaptive (merit-based) step selection
-  *stalls* (the violation stops beating its best value for 200 consecutive
+  *stalls* (the best violation has not dropped by 10% over the last 200
   steps while well above the infeasibility tolerance, *and* the objective
-  has stopped improving meaningfully in the same window — the
-  boundary-layer stall of large problems), the flow enters a tail regime
+  has settled — stopped changing in either direction by more than 0.1%
+  over the same window — for 50 consecutive steps: the boundary-layer
+  stall of large problems), the flow enters a tail regime
   where the trial step is capped at `tail_Δt` (the paper's small-step
   discretization) while the merit check stays active, and the weights tilt
   toward the range-space step (`αC` ×1.5 up, capped at `10⁴ αC`; `αJ`

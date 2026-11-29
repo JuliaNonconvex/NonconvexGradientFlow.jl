@@ -841,8 +841,12 @@ function optimize!(w::NullSpaceWorkspace)
                 f_ring_i[] = f_ring_i[] % 200 + 1
                 f_prev = f_ring[f_ring_i[]]   # the objective 200 steps ago
                 f_ring[f_ring_i[]] = f_new
+                # Symmetric: the objective has settled only when it has
+                # stopped changing in either direction (a sustained rise is
+                # the flow trading the objective for feasibility — still
+                # useful work, not a stall).
                 f_stalled =
-                    obj === nothing || f_new >= f_prev - 1e-4 * max(abs(f_prev), 1.0)
+                    obj === nothing || abs(f_new - f_prev) <= 1e-3 * max(abs(f_prev), 1.0)
                 f_stall_count[] = f_stalled ? f_stall_count[] + 1 : 0
                 if stall_count[] >= 50
                     if viol_best[] > 1.0 && θ_eff[] < 8 * options.step_safety
