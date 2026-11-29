@@ -73,10 +73,17 @@ Options for [`NullSpaceAlg`](@ref):
   the exponential feasibility decay is preserved in the tail. `Inf`
   disables the cap.
 - `tail_Δt = 0.05`: when the adaptive (merit-based) step selection
-  *stalls* (the violation stops improving for 50 consecutive steps — the
-  boundary-layer stall of large problems), the flow switches to the
-  paper's fixed small-step discretization with step `tail_Δt`, which keeps
-  the feasibility decaying geometrically near the solution.
+  *stalls* (the violation stops beating its best value for 200 consecutive
+  steps while well above the infeasibility tolerance, *and* the objective
+  has stopped improving meaningfully in the same window — the
+  boundary-layer stall of large problems), the flow enters a tail regime
+  where the trial step is capped at `tail_Δt` (the paper's small-step
+  discretization) while the merit check stays active, and the weights tilt
+  toward the range-space step (`αC` ×1.5 up, capped at `10⁴ αC`; `αJ`
+  ÷1.5 down, floored at `10⁻⁴ αJ`) until the Gauss–Newton pull breaks the
+  boundary-layer balance and the violation decays. The merit is
+  re-weighted with the same values, so the Lemma 4.1 descent identity
+  holds at every weight and the line search keeps guarding the steps.
   `tail_Δt = nothing` keeps the adaptive selection throughout.
 - `keep_all = false`: when `true`, the full trajectory (iterate, objective
   value and violation) is stored in the [`NullSpaceResult`](@ref).

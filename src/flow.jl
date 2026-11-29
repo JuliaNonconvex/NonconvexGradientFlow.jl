@@ -289,9 +289,10 @@ function _null_direction(∇f, A, C, ::Nothing, options, warm; bs=nothing)
         d′, λ′, μ, W = project_feasible_direction_pg(
             .-p, A, C; λ0=λ0, μ0=μ0, maxit=options.dual_solver_iters
         )
-        # The projected-gradient multipliers only approximate the dual-QP
-        # solution; take the exact orthogonal projection onto the null
-        # space of the returned working set.
+        # The projected-gradient iterate identifies the tangency set
+        # W = {μ > 0} but only approximates the projection; the exact
+        # null-space projection over W (the paper's formula (3.24) with
+        # Î = W) is taken on top.
         ξJ = _null_space_projection(p, A, C[W, :]; bs=bs)
     end
     return ξJ, λ′, μ, nothing, W
@@ -442,7 +443,12 @@ function optimize!(w::NullSpaceWorkspace)
     # equals αJ ξJ + αC ξC.
     warm = w.state
     tail_mode = Ref(false)      # the fixed-step tail regime (stall-triggered)
+    tail_αC = Ref(0.0)          # the ramped αC once the tail regime is on
+    tail_αJ = Ref(0.0)          # the ramped-down αJ once the tail regime is on
     stall_count = Ref(0)
+    viol_best = Ref(Inf)        # the best violation seen (stall reference)
+    f_ring = zeros(200)         # sliding window of the last 200 objectives
+    f_ring_i = Ref(0)
     function dirfun(x)
         fx, ∇f = if jstate === nothing
             _eval_objective(obj, x, fcalls)
@@ -519,7 +525,18 @@ function optimize!(w::NullSpaceWorkspace)
             cand = _candidate_sd(sd, options)
             ξJ, λ, μI, Λ, W = _null_direction(∇f, Jh, C, cand, options, warm; bs=bs)
         end
-        d = .-options.αJ .* ξJ .- options.αC .* ξC
+        # The effective weights inside the tail regime (see the stall logic
+        # below): αC is ramped up and αJ ramped down to break the
+        # boundary-layer balance. The merit below uses the same weights, so
+        # the Lemma 4.1 identity ∇φ = αJ_eff ξJ + αC_eff ξC = -d holds at
+        # every weight and the merit line search stays a valid descent
+        # check. (Ramping αC alone is canceled by the scalar step cap —
+        # the cap scales like 1/|d| — while ramping αJ down directly
+        # reduces the violation-regenerating null-space push and loosens
+        # the cap.)
+        αCeff = tail_mode[] ? tail_αC[] : options.αC
+        αJeff = tail_mode[] ? tail_αJ[] : options.αJ
+        d = .-αJeff .* ξJ .- αCeff .* ξC
         Δt_cap = min(
             _sd_step_cap(sd, d, tol),
             _scalar_step_cap(h, Jh, g, Jg, I, d, tol; θ=options.step_safety),
@@ -539,11 +556,11 @@ function optimize!(w::NullSpaceWorkspace)
         Λfull = _pad_sd_multipliers(sd, cand, Λ)
         sdlin, sdquad = _sd_merit_terms(m, x, Λfull)
         φ =
-            options.αJ * fx +
+            αJeff * fx +
             dot(Λvec, CI_x) +
-            (options.αC / 2) * dot(CI_x, applyS(CI_x)) +
+            (αCeff / 2) * dot(CI_x, applyS(CI_x)) +
             sdlin +
-            (options.αC / 2) * sdquad
+            (αCeff / 2) * sdquad
         mer = function (xt)
             fxt = obj === nothing ? 0.0 : obj(xt)
             fcalls[] += 1
@@ -559,11 +576,11 @@ function optimize!(w::NullSpaceWorkspace)
             gscreened = vcat(gt, gbt)[kept_g]
             CIt = isempty(I) ? ht : vcat(ht, gscreened[I])
             sl, sq = _sd_merit_terms(m, xt, Λfull)
-            return options.αJ * fxt +
+            return αJeff * fxt +
                    dot(Λvec, CIt) +
-                   (options.αC / 2) * dot(CIt, applyS(CIt)) +
+                   (αCeff / 2) * dot(CIt, applyS(CIt)) +
                    sl +
-                   (options.αC / 2) * sq
+                   (αCeff / 2) * sq
         end
         return (
             d=d,
@@ -664,9 +681,16 @@ function optimize!(w::NullSpaceWorkspace)
             break
         end
 
-        Δt = if options.Δt === :adaptive && !tail_mode[]
+        Δt = if options.Δt === :adaptive
             t = 0.0
             t0 = min(options.Δt_init, info.Δt_cap)
+            # The tail regime (engaged when the adaptive selection stalls
+            # in the boundary layer) keeps the merit-based selection but
+            # caps the trial size at tail_Δt: the paper's small-step
+            # discretization, still with the exact-descent check (which
+            # remains valid under the ramped weight, since the merit uses
+            # the same αC_eff as the direction).
+            tail_mode[] && (t0 = min(t0, Float64(options.tail_Δt)))
             for kk in 1:options.max_step_trials
                 tt = t0 / 2^(kk - 1)
                 # The merit check uses the Euler trial point: the Lemma 4.1
@@ -679,12 +703,6 @@ function optimize!(w::NullSpaceWorkspace)
                 end
             end
             t == 0.0 ? t0 / 2^(options.max_step_trials - 1) : t
-        elseif options.Δt === :adaptive
-            # The tail regime (engaged when the adaptive selection stalls
-            # in the boundary layer): the paper's fixed small-step
-            # discretization — a small fixed step keeps the feasibility
-            # dynamics decaying geometrically near the solution.
-            Float64(options.tail_Δt)
         else
             Float64(options.Δt)
         end
@@ -709,15 +727,43 @@ function optimize!(w::NullSpaceWorkspace)
         # essentially no progress on the violation for a stretch while it
         # is still well above the infeasibility tolerance (the
         # boundary-layer stall of large problems), engage the fixed
-        # small-step tail regime. A slow but progressing crawl is left to
-        # the adaptive mode.
-        if options.Δt === :adaptive && !tail_mode[] && options.tail_Δt !== nothing
-            if viol > 10 * tol.infeas && viol_new >= viol * 0.9999
-                stall_count[] += 1
-            else
-                stall_count[] = 0
+        # small-step tail regime. The reference is the *best* violation
+        # seen so far, not the previous step: the boundary-layer
+        # oscillation (violation bouncing without net progress) must count
+        # as a stall too. The tail only engages once the *objective* has
+        # also stopped improving meaningfully — less than 0.01% over the
+        # last 200 steps: while the flow is still trading the boundary
+        # layer for objective descent, that is useful work and is left to
+        # the adaptive mode. Inside the tail regime, a continuing stall
+        # tilts the weights toward the range-space step: αC up and αJ
+        # down, so the Gauss–Newton pull eventually breaks the balance and
+        # the violation decays.
+        if options.Δt === :adaptive && options.tail_Δt !== nothing
+            if !tail_mode[]
+                if viol > 10 * tol.infeas && viol_new >= viol_best[] * 0.9999
+                    stall_count[] += 1
+                else
+                    stall_count[] = 0
+                    viol_best[] = min(viol_best[], viol_new)
+                end
+                f_ring_i[] = f_ring_i[] % 200 + 1
+                f_prev = f_ring[f_ring_i[]]   # the objective 200 steps ago
+                f_ring[f_ring_i[]] = f_new
+                f_stalled =
+                    obj === nothing || f_new >= f_prev - 1e-4 * max(abs(f_prev), 1.0)
+                if stall_count[] >= 200 && f_stalled
+                    tail_mode[] = true
+                    tail_αC[] = options.αC
+                    tail_αJ[] = options.αJ
+                end
+            elseif viol_new > 10 * tol.infeas
+                if viol_new < viol_best[] * 0.9999
+                    viol_best[] = min(viol_best[], viol_new)
+                else
+                    tail_αC[] = min(tail_αC[] * 1.5, 1e4 * options.αC)
+                    tail_αJ[] = max(tail_αJ[] / 1.5, 1e-4 * options.αJ)
+                end
             end
-            stall_count[] >= 200 && (tail_mode[] = true)
         end
         push!(viol_history, viol_new)
         options.keep_all && push!(trajectory, (copy(x_new), f_new, viol_new))
