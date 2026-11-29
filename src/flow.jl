@@ -472,10 +472,14 @@ function optimize!(w::NullSpaceWorkspace)
     tail_mode = Ref(false)      # the fixed-step tail regime (stall-triggered)
     tail_αC = Ref(0.0)          # the ramped αC once the tail regime is on
     tail_αJ = Ref(0.0)          # the ramped-down αJ once the tail regime is on
-    stall_count = Ref(0)
     viol_best = Ref(Inf)        # the best violation seen (stall reference)
+    vbr = zeros(200)            # ring of the best-violation history
+    vbr_i = Ref(0)
+    stall_count = Ref(0)        # consecutive stalled snapshots (violation)
+    f_stall_count = Ref(0)      # consecutive stalled snapshots (objective)
     f_ring = zeros(200)         # sliding window of the last 200 objectives
     f_ring_i = Ref(0)
+    θ_eff = Ref(options.step_safety)   # the (adaptively loosened) step safety
     s_bfgs = Vector{Vector{Float64}}()   # reduced-space L-BFGS pairs
     y_bfgs = Vector{Vector{Float64}}()
     prev_bfgs = Ref{Union{Nothing,Tuple{Vector{Float64},Vector{Float64},Vector{Int}}}}(
@@ -599,8 +603,7 @@ function optimize!(w::NullSpaceWorkspace)
             end
         end
         Δt_cap = min(
-            _sd_step_cap(sd, d, tol),
-            _scalar_step_cap(h, Jh, g, Jg, I, d, tol; θ=options.step_safety),
+            _sd_step_cap(sd, d, tol), _scalar_step_cap(h, Jh, g, Jg, I, d, tol; θ=θ_eff[])
         )
         # The full-length inequality multipliers (zeros on the inactive
         # outputs) for the result; μI is the QP-level vector (length |I|)
@@ -812,41 +815,50 @@ function optimize!(w::NullSpaceWorkspace)
         iter = k
 
         Δx = norm(x_new .- x, Inf)
-        # Stall detection: when the adaptive step selection makes
-        # essentially no progress on the violation for a stretch while it
-        # is still well above the infeasibility tolerance (the
-        # boundary-layer stall of large problems), engage the fixed
-        # small-step tail regime. The reference is the *best* violation
-        # seen so far, not the previous step: the boundary-layer
-        # oscillation (violation bouncing without net progress) must count
-        # as a stall too. The tail only engages once the *objective* has
-        # also stopped improving meaningfully — less than 0.01% over the
-        # last 200 steps: while the flow is still trading the boundary
-        # layer for objective descent, that is useful work and is left to
-        # the adaptive mode. Inside the tail regime, a continuing stall
-        # tilts the weights toward the range-space step: αC up and αJ
-        # down, so the Gauss–Newton pull eventually breaks the balance and
-        # the violation decays.
+        # Stall detection: when the violation stops improving at a
+        # meaningful rate — the best violation has not dropped by 10% over
+        # the last 200 steps while still well above the infeasibility
+        # tolerance — the flow is stalling, and the response depends on
+        # the regime. A crawl far from the boundary (best violation above
+        # 1.0) means the boundary-safety cap is throttling the
+        # gross-infeasibility repair: the cap is loosened (step_safety
+        # doubled per stall event, capped at 8x). Otherwise the flow is in
+        # the boundary layer, and once the *objective* has also stopped
+        # improving for a stretch, the fixed small-step tail regime
+        # engages and tilts the weights toward the range-space step (αC up
+        # and αJ down) so the Gauss–Newton pull breaks the balance and the
+        # violation decays. Both conditions require persistence (50
+        # consecutive stalled snapshots): transient spikes must not fire
+        # the regime change.
         if options.Δt === :adaptive && options.tail_Δt !== nothing
             if !tail_mode[]
-                if viol > 10 * tol.infeas && viol_new >= viol_best[] * 0.9999
-                    stall_count[] += 1
-                else
-                    stall_count[] = 0
-                    viol_best[] = min(viol_best[], viol_new)
-                end
+                vbr_i[] = vbr_i[] % 200 + 1
+                vprev = vbr[vbr_i[]]       # the best violation 200 steps ago
+                vbr[vbr_i[]] = viol_best[]
+                viol_best[] = min(viol_best[], viol_new)
+                stalled = viol > 10 * tol.infeas && vprev > 0 && viol_best[] >= vprev * 0.9
+                stall_count[] = stalled ? stall_count[] + 1 : 0
                 f_ring_i[] = f_ring_i[] % 200 + 1
                 f_prev = f_ring[f_ring_i[]]   # the objective 200 steps ago
                 f_ring[f_ring_i[]] = f_new
                 f_stalled =
                     obj === nothing || f_new >= f_prev - 1e-4 * max(abs(f_prev), 1.0)
-                if stall_count[] >= 200 && f_stalled
-                    tail_mode[] = true
-                    tail_αC[] = options.αC
-                    tail_αJ[] = options.αJ
+                f_stall_count[] = f_stalled ? f_stall_count[] + 1 : 0
+                if stall_count[] >= 50
+                    if viol_best[] > 1.0 && θ_eff[] < 8 * options.step_safety
+                        # Gross-infeasibility crawl: loosen the safety cap
+                        # (the stall reference restarts under the new cap).
+                        θ_eff[] = min(θ_eff[] * 2, 8 * options.step_safety)
+                        stall_count[] = 0
+                        viol_best[] = Inf
+                    elseif f_stall_count[] >= 50
+                        tail_mode[] = true
+                        tail_αC[] = options.αC
+                        tail_αJ[] = options.αJ
+                    end
                 end
             elseif viol_new > 10 * tol.infeas
-                if viol_new < viol_best[] * 0.9999
+                if viol_new < viol_best[] * 0.999
                     viol_best[] = min(viol_best[], viol_new)
                 else
                     tail_αC[] = min(tail_αC[] * 1.5, 1e4 * options.αC)

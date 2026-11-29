@@ -81,7 +81,11 @@ Options for [`NullSpaceAlg`](@ref):
   safeguard against overshooting inactive constraints into violation. The
   Gauss–Newton direction (always toward feasibility) is never capped, so
   the exponential feasibility decay is preserved in the tail. `Inf`
-  disables the cap.
+  disables the cap. If the flow crawls far from the boundary (violation
+  above 1.0) for 200 steps without progress, the cap is loosened
+  (doubled per stall event, up to `8 * step_safety`) — there the safety
+  cap throttles the gross-infeasibility repair rather than protecting
+  the boundary.
 - `tail_Δt = 0.05`: when the adaptive (merit-based) step selection
   *stalls* (the violation stops beating its best value for 200 consecutive
   steps while well above the infeasibility tolerance, *and* the objective
