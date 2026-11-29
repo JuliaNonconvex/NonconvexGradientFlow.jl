@@ -55,6 +55,16 @@ Options for [`NullSpaceAlg`](@ref):
   `:projected` (a projected-gradient iteration on the dual).
 - `dual_solver_iters = 2000`: the iteration cap of the `:projected` dual
   solver and of the conic dual QP of the SDP extension.
+- `preconditioner = :none`: the metric of the null-space step. `:lbfgs`
+  applies a limited-memory BFGS inverse-Hessian approximation to the
+  reduced gradient `ξ_J` (curvature pairs on the null-space displacement
+  and the change of `ξ_J`, taken only across steps with a stable working
+  set), making the objective descent quasi-Newton — the paper's flow with
+  a Newton-type metric. The constraint handling (dual QP and
+  Gauss–Newton) is unchanged; the quasi-Newton content is damped so the
+  step still descends the merit (the Lemma 4.1 identity). Note: on large
+  nonconvex problems with a churning active set (e.g. AC-OPF) the reduced
+  curvature is unreliable and the plain flow is the safer choice.
 - `objective_scale = :auto`: the scheme is invariant under rescaling of
   the *constraints* but not of the objective, so badly scaled objectives
   (e.g. AC-OPF cost functions with gradients of magnitude ~1e3-1e6)
@@ -103,6 +113,7 @@ mutable struct NullSpaceOptions
     eliminate_linear_eq::Bool
     dual_solver::Symbol
     dual_solver_iters::Int
+    preconditioner::Symbol
     objective_scale::Symbol
     step_safety::Float64
     tail_Δt::Union{Nothing,Float64}
@@ -124,6 +135,7 @@ function NullSpaceOptions(;
     eliminate_linear_eq=true,
     dual_solver=:activeset,
     dual_solver_iters=2000,
+    preconditioner=:none,
     objective_scale=:auto,
     step_safety=0.5,
     tail_Δt=0.05,
@@ -139,6 +151,8 @@ function NullSpaceOptions(;
         throw(ArgumentError("integrator must be :euler or :heun"))
     dual_solver in (:activeset, :projected) ||
         throw(ArgumentError("dual_solver must be :activeset or :projected"))
+    preconditioner in (:none, :lbfgs) ||
+        throw(ArgumentError("preconditioner must be :none or :lbfgs"))
     objective_scale in (:auto, :none) ||
         throw(ArgumentError("objective_scale must be :auto or :none"))
     step_safety > 0 || throw(ArgumentError("step_safety must be positive"))
@@ -163,6 +177,7 @@ function NullSpaceOptions(;
         eliminate_linear_eq,
         dual_solver,
         dual_solver_iters,
+        preconditioner,
         objective_scale,
         Float64(step_safety),
         tail_Δt === nothing ? nothing : Float64(tail_Δt),

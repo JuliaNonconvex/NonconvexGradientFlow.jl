@@ -217,6 +217,33 @@ function _gauss_newton(J::AbstractMatrix, r::AbstractVector; bs=nothing, S=nothi
     return J' * [z1; z2]
 end
 
+# The limited-memory BFGS inverse-Hessian-vector product (the two-loop
+# recursion, Nocedal & Wright Algorithm 7.4) over the reduced-space
+# curvature pairs (s, y) = (x_{k+1} - x_k, ξJ_{k+1} - ξJ_k): q = B⁻¹ g.
+function _lbfgs_two_loop(
+    s_list::Vector{Vector{Float64}}, y_list::Vector{Vector{Float64}}, g::AbstractVector
+)
+    q = collect(float.(g))
+    m = length(s_list)
+    m == 0 && return q
+    ρ = Vector{Float64}(undef, m)
+    α = Vector{Float64}(undef, m)
+    for i in m:-1:1
+        ρ[i] = 1 / dot(s_list[i], y_list[i])
+        α[i] = ρ[i] * dot(s_list[i], q)
+        q .-= α[i] .* y_list[i]
+    end
+    sl = s_list[end]
+    yl = y_list[end]
+    γ = dot(sl, yl) / max(dot(yl, yl), 1e-300)
+    q .*= max(γ, 1e-300)
+    for i in 1:m
+        β = ρ[i] * dot(y_list[i], q)
+        q .+= (α[i] - β) .* s_list[i]
+    end
+    return q
+end
+
 # The ℓ² norm of every row of a (possibly sparse) Jacobian.
 function _row_norms(J::Matrix)
     return vec(sqrt.(sum(abs2, J; dims=2)))
@@ -449,6 +476,11 @@ function optimize!(w::NullSpaceWorkspace)
     viol_best = Ref(Inf)        # the best violation seen (stall reference)
     f_ring = zeros(200)         # sliding window of the last 200 objectives
     f_ring_i = Ref(0)
+    s_bfgs = Vector{Vector{Float64}}()   # reduced-space L-BFGS pairs
+    y_bfgs = Vector{Vector{Float64}}()
+    prev_bfgs = Ref{Union{Nothing,Tuple{Vector{Float64},Vector{Float64},Vector{Int}}}}(
+        nothing
+    )
     function dirfun(x)
         fx, ∇f = if jstate === nothing
             _eval_objective(obj, x, fcalls)
@@ -480,6 +512,8 @@ function optimize!(w::NullSpaceWorkspace)
         if !(all(isfinite, h) && all(isfinite, g) && all(isfinite, Jh) && all(isfinite, Jg))
             return (
                 d=zeros(n),
+                dJ=zeros(n),
+                αJeff=options.αJ,
                 ξJ=zeros(n),
                 viol=Inf,
                 fx=NaN,
@@ -536,7 +570,34 @@ function optimize!(w::NullSpaceWorkspace)
         # the cap.)
         αCeff = tail_mode[] ? tail_αC[] : options.αC
         αJeff = tail_mode[] ? tail_αJ[] : options.αJ
-        d = .-αJeff .* ξJ .- αCeff .* ξC
+        # The null-space step, with the optional quasi-Newton metric: the
+        # reduced-space L-BFGS two-loop applied to ξJ (the paper's flow
+        # with a Newton-type metric). The quasi-Newton direction must
+        # remain a descent direction for the reduced gradient (stale or
+        # nonconvex curvature pairs). The Lemma 4.1 identity
+        # ∇φ = αJ ξJ + αC ξC is exact only for the unpreconditioned
+        # direction, so along the segment d(ω) = -αJ (ξJ + ω (q - ξJ)) -
+        # αC ξC (with the directional derivative linear in ω) the largest
+        # ω with a guaranteed merit descent is found in closed form: the
+        # maximum quasi-Newton content the line search can still guard.
+        dJ = ξJ
+        d = .-αJeff .* dJ .- αCeff .* ξC
+        if options.preconditioner === :lbfgs && !isempty(s_bfgs)
+            q = _lbfgs_two_loop(s_bfgs, y_bfgs, ξJ)
+            if dot(q, ξJ) > 1e-12 * max(norm(q) * norm(ξJ), 1e-300)
+                gφ = .-(αJeff .* ξJ .+ αCeff .* ξC)   # -∇φ
+                dq = .-αJeff .* q .- αCeff .* ξC
+                nd = -dot(gφ, dq)                     # ∇φᵀd(1)
+                if nd >= 0
+                    denom = αJeff * dot(q .- ξJ, gφ)
+                    ω = denom > 0 ? min(1.0, 0.9 * dot(gφ, gφ) / denom) : 0.0
+                    dJ = ξJ .+ ω .* (q .- ξJ)
+                else
+                    dJ = q
+                end
+                d = .-αJeff .* dJ .- αCeff .* ξC
+            end
+        end
         Δt_cap = min(
             _sd_step_cap(sd, d, tol),
             _scalar_step_cap(h, Jh, g, Jg, I, d, tol; θ=options.step_safety),
@@ -584,6 +645,8 @@ function optimize!(w::NullSpaceWorkspace)
         end
         return (
             d=d,
+            dJ=dJ,
+            αJeff=αJeff,
             ξJ=ξJ,
             viol=viol,
             fx=fx,
@@ -665,6 +728,32 @@ function optimize!(w::NullSpaceWorkspace)
         μfull = info.μfull
         φ = info.φ
         mer = info.mer
+
+        # The reduced-space L-BFGS curvature pair: the tangent displacement
+        # of the previous step (Δt·αJ·dJ, not the full step — the
+        # range-space correction would contaminate the reduced curvature)
+        # and the change of the reduced gradient. Pairs are taken only when
+        # the working set is unchanged across the step (the reduced
+        # gradient jumps discontinuously when the tangency set churns, so
+        # such steps carry no objective curvature) and only with positive
+        # curvature (indefinite regions are skipped).
+        if options.preconditioner === :lbfgs && obj !== nothing
+            if prev_bfgs[] !== nothing
+                sp, ξJp, Wp = prev_bfgs[]
+                if W == Wp
+                    y = ξJ .- ξJp
+                    sy = dot(sp, y)
+                    if sy > 1e-10 * max(norm(sp) * norm(y), 1e-300)
+                        push!(s_bfgs, copy(sp))
+                        push!(y_bfgs, copy(y))
+                        while length(s_bfgs) > 10
+                            popfirst!(s_bfgs)
+                            popfirst!(y_bfgs)
+                        end
+                    end
+                end
+            end
+        end
 
         # Convergence assessment on the CURRENT iterate (the reported
         # minimizer is the point where the KKT conditions hold, not the
@@ -782,6 +871,11 @@ function optimize!(w::NullSpaceWorkspace)
         fx = f_new
         viol = viol_new
         warm = (; W=copy(W), λ=copy(λ), μ=copy(μI), Λ=Λ)
+        # The tangent displacement of this step for the L-BFGS pairing
+        # (the Euler tangent component, whichever integrator ran).
+        if options.preconditioner === :lbfgs
+            prev_bfgs[] = (Δt .* info.αJeff .* info.dJ, copy(ξJ), copy(W))
+        end
     end
 
     convstate = ConvergenceState{Float64}(;

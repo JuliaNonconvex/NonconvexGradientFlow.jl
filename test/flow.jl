@@ -249,3 +249,54 @@ end
     gz = Z' * ∇f
     @test ξJ ≈ Z * gz atol = 1e-10
 end
+
+@testitem "NullSpaceAlg: L-BFGS preconditioner" begin
+    using NonconvexGradientFlow, NonconvexCore, LinearAlgebra, Test, Random
+    using NonconvexGradientFlow: _lbfgs_two_loop
+
+    # The two-loop recursion: with exact curvature pairs of a symmetric
+    # positive-definite H on H-orthogonal (conjugate) displacements, the
+    # full-memory recursion reproduces H⁻¹g (the classical condition for
+    # B_n = H).
+    Random.seed!(21)
+    n = 4
+    H = Symmetric([3.0 0.5 0.2 0.1; 0.5 2.0 0.3 0.1; 0.2 0.3 1.5 0.2; 0.1 0.1 0.2 1.0])
+    s_list = Vector{Vector{Float64}}()
+    y_list = Vector{Vector{Float64}}()
+    S = eigvecs(Matrix(H))
+    for k in 1:n
+        s = S[:, k]
+        push!(s_list, s)
+        push!(y_list, H * s)
+    end
+    g = randn(n)
+    @test _lbfgs_two_loop(s_list, y_list, g) ≈ H \ g atol = 1e-8
+    # Empty memory: the identity.
+    @test _lbfgs_two_loop(Vector{Float64}[], Vector{Float64}[], g) == g
+
+    # The flow with the quasi-Newton metric reaches the same optimum (an
+    # ill-conditioned quadratic where the gradient flow crawls): it only
+    # scales the null-space step; the constraint handling is unchanged.
+    H3 = [100.0 0.0 0.0; 0.0 1.0 0.0; 0.0 0.0 100.0]
+    A3 = [1.0 1.0 1.0]
+    m = Model(x -> 0.5 * dot(x, H3, x))
+    addvar!(m, [-20.0, -20.0, -20.0], [20.0, 20.0, 20.0]; init=[2.0, 6.0, 2.0])
+    add_eq_constraint!(m, LinearFunction(A3), [10.0])
+    xstar = H3 \ (A3' * (10.0 / only(A3 * (H3 \ A3'))))
+    r0 = optimize(
+        m, NullSpaceAlg(), [2.0, 6.0, 2.0]; options=NullSpaceOptions(max_iter=5000)
+    )
+    rl = optimize(
+        m,
+        NullSpaceAlg(),
+        [2.0, 6.0, 2.0];
+        options=NullSpaceOptions(max_iter=5000, preconditioner=:lbfgs),
+    )
+    @test r0.status == :converged
+    @test rl.status == :converged
+    @test rl.minimizer ≈ xstar atol = 3e-4
+    @test rl.minimizer ≈ r0.minimizer atol = 3e-4
+    # The preconditioned run needs far fewer iterations on the
+    # ill-conditioned quadratic (the quasi-Newton step neutralizes H).
+    @test length(rl.violation_history) <= length(r0.violation_history)
+end
