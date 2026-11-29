@@ -45,9 +45,25 @@ function _eq_projection(
 end
 
 # Least-squares solution of M Mᵀ ν = y (consistent whenever y ∈ range(M)).
-# Dense: rank-safe via the pseudo-inverse. Sparse: the paper's Remark 3.9
-# path — a Cholesky factorization of the ridge-regularized normal
-# equations, so no dense normal matrix is ever formed.
+# Dense: the QR-based normal solve — with M Mᵀ = RᵀR from qr(Mᵀ), two
+# triangular solves give ν = (M Mᵀ)⁻¹ y without ever forming the normal
+# matrix or squaring the condition number (backward-stable at ~κ(M)·ε);
+# rank-deficient or wide (m > n) matrices fall back to the pseudo-inverse.
+# Sparse: the augmented KKT / blocked-solver paths.
+function _solve_normal(M::Matrix, y::AbstractVector)
+    m, n = size(M)
+    if m <= n
+        F = qr(Matrix(M'))
+        R = Matrix(F.R)
+        r1 = R[1:m, 1:m]
+        dmax = maximum(abs, diag(r1); init=1.0)
+        if all(i -> abs(r1[i, i]) > 1e-12 * max(dmax, 1.0), 1:m)
+            return r1 \ (r1' \ y)
+        end
+    end
+    return pinv(M * M') * y
+end
+
 function _solve_normal(M::AbstractMatrix, y::AbstractVector)
     return pinv(M * M') * y
 end
@@ -98,14 +114,12 @@ end
 #   z₂ = S⁻¹ (y₂ - C (Jhᵀ A⁻¹ y₁)),  S = C (Jhᵀ A⁻¹ Jh) Cᵀ + λI
 #   z₁ = A⁻¹ y₁ - A⁻¹ (Jh (Cᵀ z₂))
 # Returns (z₁, z₂).
-function _blocked_solve(
-    bs::BlockedSolver, C::AbstractMatrix, y1::AbstractVector, y2::AbstractVector
-)
+# The Schur complement of the blocked system for a given candidate block:
+# S = C Cᵀ + λI - C (Jhᵀ A⁻¹ Jh) Cᵀ (built once; reused by the merit
+# evaluations, which otherwise redo the |I| triangular solves per trial).
+function _schur(bs::BlockedSolver, C::AbstractMatrix)
     Jh = bs.Jh
-    t1 = bs.F \ y1
-    Gy1 = Jh' * t1
     m = size(C, 1)
-    # S = D - Bᵀ A⁻¹ B = C Cᵀ + λI - C (Jhᵀ A⁻¹ Jh) Cᵀ
     S = Matrix{Float64}(C * C')
     for j in 1:m
         wj = Jh' * (bs.F \ (Jh * Vector(C[j, :])))
@@ -114,9 +128,28 @@ function _blocked_solve(
         end
     end
     S[diagind(S)] .+= bs.λ
-    z2 = S \ (y2 .- C * Gy1)
+    return S
+end
+
+# Apply the blocked solve with a precomputed Schur complement.
+function _apply_schur(
+    bs::BlockedSolver,
+    C::AbstractMatrix,
+    S::Matrix{Float64},
+    y1::AbstractVector,
+    y2::AbstractVector,
+)
+    Jh = bs.Jh
+    t1 = bs.F \ y1
+    z2 = S \ (y2 .- C * (Jh' * t1))
     z1 = t1 .- bs.F \ (Jh * (C' * z2))
     return z1, z2
+end
+
+function _blocked_solve(
+    bs::BlockedSolver, C::AbstractMatrix, y1::AbstractVector, y2::AbstractVector
+)
+    return _apply_schur(bs, C, _schur(bs, C), y1, y2)
 end
 
 # The row of C d violating C d ≤ 0 the most (or nothing).

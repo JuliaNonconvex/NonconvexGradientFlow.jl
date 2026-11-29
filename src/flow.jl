@@ -818,18 +818,33 @@ function _merit_S(DC::AbstractMatrix; bs=nothing)
     if isempty(DC)
         return v -> v
     elseif bs !== nothing
-        C = DC[(size(bs.Jh, 1) + 1):end, :]
+        m_eq = size(bs.Jh, 1)
+        C = DC[(m_eq + 1):end, :]
+        S = _schur(bs, C)   # built once; reused by every merit evaluation
         return v -> begin
-            v1 = v[1:size(bs.Jh, 1)]
-            v2 = v[(size(bs.Jh, 1) + 1):end]
-            z1, z2 = _blocked_solve(bs, C, v1, v2)
+            z1, z2 = _apply_schur(bs, C, S, v[1:m_eq], v[(m_eq + 1):end])
             [z1; z2]
         end
     elseif DC isa SparseMatrixCSC
         return v -> _solve_normal(DC, v)
     else
-        S = pinv(DC * DC')
-        return v -> S * v
+        # Dense: factorize qr(DCᵀ) once and apply (DC DCᵀ)⁺ v with two
+        # triangular solves on the cached R₁ = the leading m×m block of R
+        # (DC DCᵀ = R₁ᵀ R₁). Rank-deficient blocks fall back to a cached
+        # pseudo-inverse (matvec only).
+        m = size(DC, 1)
+        F = qr(Matrix(DC'))
+        R = Matrix(F.R)
+        r1 = R[1:m, 1:m]
+        dmax = maximum(abs, diag(r1); init=1.0)
+        healthy = size(DC, 2) >= m &&
+                  all(i -> abs(r1[i, i]) > 1e-12 * max(dmax, 1.0), 1:m)
+        if healthy
+            return v -> r1 \ (r1' \ v)
+        else
+            Sd = pinv(DC * DC')
+            return v -> Sd * v
+        end
     end
 end
 
