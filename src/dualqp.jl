@@ -324,8 +324,44 @@ function project_feasible_direction_pg(
     m_eq == length(λ) && m_in == length(μ) ||
         throw(DimensionMismatch("warm-start multipliers do not match the constraint rows"))
     d = p .- A' * λ .- C' * μ
-    # The Lipschitz constant of the dual quadratic is ‖[A; C]‖² ≤ (‖A‖ + ‖C‖)².
-    L = max((opnorm(A) + opnorm(C))^2, 1e-12)
+    # The Lipschitz constant of the dual quadratic is ‖[A; C]‖². Dense:
+    # (‖A‖₂ + ‖C‖₂)². Sparse: the 2-norm is unavailable and the
+    # 1/∞-norm bound is far too loose for OPF-scale Jacobians (steps ~100×
+    # too small), so estimate it with power iterations on M Mᵀ (a few
+    # matvecs, O(nnz)); the backtracking bound stays valid because the
+    # line search rejects any step violating the quadratic upper bound.
+    L = if A isa SparseMatrixCSC || C isa SparseMatrixCSC
+        # Power iterations on M Mᵀ (M = [A; C]), which acts on the row
+        # space: w = Mᵀ v, v ← M w (a few matvecs, O(nnz)). Converged to a
+        # relative tolerance: a rough estimate makes the projected-gradient
+        # steps tiny on badly conditioned dual QPs (OPF-scale Jacobians
+        # have a wide spectrum) and the solver would never reach the KKT
+        # tolerance. The backtracking line search remains the correctness
+        # backstop (it rejects any step violating the quadratic bound).
+        ma = size(A, 1)
+        m = ma + size(C, 1)
+        v = randn(m)
+        v ./= max(norm(v), 1e-30)
+        est = 0.0
+        for _ in 1:300
+            w = A' * view(v, 1:ma) + C' * view(v, (ma + 1):m)
+            u = vcat(A * w, C * w)
+            nu = norm(u)
+            nu < 1e-30 && break
+            v = u ./ nu
+            est_new = norm(w)^2    # the Rayleigh quotient ‖Mᵀ v‖²
+            if est > 0 && abs(est_new - est) <= 1e-4 * est
+                est = est_new
+                break
+            end
+            est = est_new
+        end
+        max(1.01 * est, 1e-12)
+    else
+        # Exact: the largest singular value of the stacked matrix.
+        opnorm(vcat(A, C))^2
+    end
+    L = max(L, 1e-12)
     res = Inf
     for _ in 1:maxit
         gλ = .-A * d

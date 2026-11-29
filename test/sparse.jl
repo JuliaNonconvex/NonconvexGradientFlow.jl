@@ -29,6 +29,33 @@
     end
 end
 
+@testitem "Projected-gradient dual QP: sparse matrices" begin
+    using NonconvexGradientFlow, NonconvexCore, LinearAlgebra, Test, SparseArrays, Random
+    using NonconvexGradientFlow: project_feasible_direction_pg, project_feasible_direction
+
+    Random.seed!(13)
+    for trial in 1:10
+        n = 20
+        p = randn(n)
+        A = sprandn(rand(1:8), n, 0.3)
+        m = rand(1:10)
+        C = sprandn(m, n, 0.4)
+        d1, _, μ1, W1 = project_feasible_direction_pg(p, A, C)
+        d2, _, μ2, W2 = project_feasible_direction_pg(p, Matrix(A), Matrix(C))
+        # The sparse and dense iterations use different (both valid)
+        # Lipschitz estimates, so the raw iterates agree only loosely;
+        # the flow's exact re-projection over the identified working set
+        # is what must agree (the projected-gradient iteration is a
+        # working-set identifier, like the dense dual QP tests).
+        @test d1 ≈ d2 atol = 1e-3
+        @test W1 == W2
+        M1 = size(A, 1) == 0 ? C[W1, :] : (isempty(W1) ? A : vcat(A, C[W1, :]))
+        d1p = isempty(M1) ? copy(p) : p .- M1' * (pinv(Matrix(M1 * M1')) * (M1 * p))
+        d3, _, _, _ = project_feasible_direction(p, Matrix(A), Matrix(C))
+        @test d1p ≈ d3 atol = 1e-6
+    end
+end
+
 @testitem "Blocked solver: maintained Schur matches the direct solve" begin
     using NonconvexGradientFlow, NonconvexCore, LinearAlgebra, Test, SparseArrays, Random
     using NonconvexGradientFlow:
