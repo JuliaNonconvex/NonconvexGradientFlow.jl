@@ -20,28 +20,39 @@
 # ν = (M Mᵀ)⁺ (M p). Returns (d, λ, μ_W) splitting ν into the equality and
 # working-set parts.
 function _eq_projection(
-    p::AbstractVector, A::AbstractMatrix, C::AbstractMatrix, W::Vector{Int}; bs=nothing
+    p::AbstractVector,
+    A::AbstractMatrix,
+    C::AbstractMatrix,
+    W::Vector{Int};
+    bs=nothing,
+    S=nothing,
 )
     m_eq = size(A, 1)
-    M = if m_eq == 0
-        C[W, :]
-    elseif isempty(W)
-        A
-    else
-        vcat(A, C[W, :])
-    end
-    if isempty(M)
+    if m_eq == 0 && isempty(W)
         return copy(p), zeros(m_eq), zeros(0)
     end
-    ν = if bs === nothing
-        _solve_normal(M, M * p)
-    else
-        CW = C[W, :]
-        z1, z2 = _blocked_solve(bs, CW, A * p, CW * p)
-        [z1; z2]
+    if bs === nothing
+        M = if m_eq == 0
+            C[W, :]
+        elseif isempty(W)
+            A
+        else
+            vcat(A, C[W, :])
+        end
+        ν = _solve_normal(M, M * p)
+        d = p .- M' * ν
+        return d, ν[1:m_eq], ν[(m_eq + 1):end]
     end
-    d = p .- M' * ν
-    return d, ν[1:m_eq], ν[(m_eq + 1):end]
+    # Blocked path: C stays full (no C[W, :] slice) and the Schur complement
+    # is either the maintained one or built once.
+    S = S === nothing ? _schur(bs, C[W, :]) : S
+    Ap = A * p
+    Cp = C * p
+    z1, z2 = _apply_schur(bs, C, W, S, Ap, Cp[W])
+    s = zeros(size(C, 1))
+    s[W] .= z2
+    d = p .- A' * z1 .- C' * s
+    return d, z1, z2
 end
 
 # Least-squares solution of M Mᵀ ν = y (consistent whenever y ∈ range(M)).
@@ -117,15 +128,20 @@ end
 # The Schur complement of the blocked system for a given candidate block:
 # S = C Cᵀ + λI - C (Jhᵀ A⁻¹ Jh) Cᵀ (built once; reused by the merit
 # evaluations, which otherwise redo the |I| triangular solves per trial).
+# The A⁻¹ applications are batched: Y = A⁻¹ (Jh Cᵀ) is one sparse Cholesky
+# backsolve with |I| right-hand sides per chunk rather than |I| separate
+# solves, and C G Cᵀ = C (Jhᵀ Y) is a sparse-dense product (the old
+# per-row dot products meant m² sparse row extractions).
 function _schur(bs::BlockedSolver, C::AbstractMatrix)
     Jh = bs.Jh
     m = size(C, 1)
     S = Matrix{Float64}(C * C')
-    for j in 1:m
-        wj = Jh' * (bs.F \ (Jh * Vector(C[j, :])))
-        for i in 1:m
-            S[i, j] -= dot(C[i, :], wj)
-        end
+    b = 128
+    for j0 in 1:b:m
+        j1 = min(j0 + b - 1, m)
+        W = Jh * Matrix(C[j0:j1, :])'   # m_eq × k
+        Y = bs.F \ W                    # batched backsolve
+        S[:, j0:j1] .-= C * (Jh' * Y)  # sparse-dense: (i, k) = c_i G c_{j0+k}
     end
     S[diagind(S)] .+= bs.λ
     return S
@@ -146,11 +162,55 @@ function _apply_schur(
     return z1, z2
 end
 
+# The indexed form: C is the *full* candidate matrix and W the working-set
+# rows, so C[W, :] is never materialized (sparse row slicing costs a binary
+# search per stored entry — the dominant overhead of the active-set loop).
+function _apply_schur(
+    bs::BlockedSolver,
+    C::AbstractMatrix,
+    W::Vector{Int},
+    S::Matrix{Float64},
+    y1::AbstractVector,
+    y2::AbstractVector,
+)
+    Jh = bs.Jh
+    t1 = bs.F \ y1
+    z2 = S \ (y2 .- (C * (Jh' * t1))[W])
+    s = zeros(size(C, 1))
+    s[W] .= z2
+    z1 = t1 .- bs.F \ (Jh * (C' * s))
+    return z1, z2
+end
+
 function _blocked_solve(
     bs::BlockedSolver, C::AbstractMatrix, y1::AbstractVector, y2::AbstractVector
 )
     return _apply_schur(bs, C, _schur(bs, C), y1, y2)
 end
+
+# Rank-1 update of the Schur complement when the working-set row i is
+# appended: S_new = [S  u; uᵀ  v] with u = C_W(c - Gc), v = c·c + λ - c·Gc,
+# G = Jhᵀ A⁻¹ Jh (one backsolve for Gc).
+function _schur_add!(
+    bs::BlockedSolver, C::AbstractMatrix, W::Vector{Int}, S::Matrix{Float64}, i::Int
+)
+    Jh = bs.Jh
+    cv = Vector(C[i, :])
+    Gc = Jh' * (bs.F \ (Jh * cv))
+    u = (C * (cv .- Gc))[W]
+    v = dot(cv, cv) + bs.λ - dot(cv, Gc)
+    m = length(W)
+    S2 = Matrix{Float64}(undef, m + 1, m + 1)
+    S2[1:m, 1:m] .= S
+    S2[1:m, m + 1] .= u
+    S2[m + 1, 1:m] .= u
+    S2[m + 1, m + 1] = v
+    return S2
+end
+
+# Deleting working-set row j deletes row/column j of the Schur complement
+# (each term of S restricts exactly to the remaining rows).
+_schur_delete!(S::Matrix{Float64}, j::Int) = S[1:(size(S, 1)) .!= j, 1:(size(S, 2)) .!= j]
 
 # The row of C d violating C d ≤ 0 the most (or nothing).
 function _most_violated(Cd::AbstractVector, tol::Real)
@@ -161,13 +221,16 @@ function _most_violated(Cd::AbstractVector, tol::Real)
 end
 
 """
-    project_feasible_direction(p, A, C; W0 = nothing, tol = 1e-10)
+    project_feasible_direction(p, A, C; W0 = nothing, tol = 1e-10, bs = nothing)
 
 Projects `p` onto the cone of feasible directions `{d : A d = 0, C d ≤ 0}`
 via an active-set iteration on the inequality multipliers (Goldfarb–Idnani
 style). Returns `(d, λ, μ, W)` with `d = p - Aᵀλ - Cᵀμ`, `μ ≥ 0` supported
 on the working set `W`, `A d = 0` and `C d ≤ 0` up to `tol`. `W0` (an
-iterable of row indices) warm-starts the working set.
+iterable of row indices) warm-starts the working set. With a `BlockedSolver`
+`bs`, the Schur complement of the candidate block is maintained across the
+active-set loop (rank-1 update on adds, row/column drop on deletes) instead
+of being rebuilt per working-set change.
 """
 function project_feasible_direction(
     p::AbstractVector,
@@ -189,16 +252,22 @@ function project_feasible_direction(
     W = if W0 === nothing
         Int[]
     else
-        filter!(w -> 1 <= w <= m, unique!(sort!(Int[W0...])))
+        filter!(w -> 1 <= w <= m, sort!(unique(Int[W0...])))
     end
-    d, λ, μW = _eq_projection(p, A, C, W; bs=bs)
-    maxiter = max(10 * (m + m_eq) + 20, 100)
+    # The maintained Schur complement of the blocked system: its rows and
+    # columns correspond one-to-one with W *in insertion order* (a delete
+    # drops row/column j, an add appends one), so W must never be sorted
+    # while S is maintained.
+    S = bs === nothing ? nothing : _schur(bs, C[W, :])
+    d, λ, μW = _eq_projection(p, A, C, W; bs=bs, S=S)
+    maxiter = min(max(10 * (m + m_eq) + 20, 100), 500)
     for _ in 1:maxiter
         if !isempty(W)
             j = argmin(μW)
             if μW[j] < -tol
                 deleteat!(W, j)
-                d, λ, μW = _eq_projection(p, A, C, W; bs=bs)
+                S = bs === nothing ? nothing : _schur_delete!(S, j)
+                d, λ, μW = _eq_projection(p, A, C, W; bs=bs, S=S)
                 continue
             end
         end
@@ -208,9 +277,9 @@ function project_feasible_direction(
         # numerical residue of a degenerate (linearly dependent) system;
         # re-adding it cannot improve the projection.
         i in W && break
+        S = bs === nothing ? nothing : _schur_add!(bs, C, W, S, i)
         push!(W, i)
-        sort!(W)
-        d, λ, μW = _eq_projection(p, A, C, W; bs=bs)
+        d, λ, μW = _eq_projection(p, A, C, W; bs=bs, S=S)
     end
     μ = zeros(m)
     μ[W] .= μW

@@ -203,14 +203,17 @@ end
 
 # Gauss–Newton direction Jᵀ (J Jᵀ)⁺ r: the minimal-norm d with J d = r on
 # the reachable subspace (rank-safe; sparse via the Cholesky path of
-# `_solve_normal`, or the blocked solver when provided).
-function _gauss_newton(J::AbstractMatrix, r::AbstractVector; bs=nothing)
+# `_solve_normal`, or the blocked solver when provided — `S`, when given,
+# is the precomputed Schur complement of the candidate block).
+function _gauss_newton(J::AbstractMatrix, r::AbstractVector; bs=nothing, S=nothing)
     if bs === nothing
         return J' * _solve_normal(J, r)
     end
     m_eq = size(bs.Jh, 1)
     C = J[(m_eq + 1):end, :]
-    z1, z2 = _blocked_solve(bs, C, r[1:m_eq], r[(m_eq + 1):end])
+    z1, z2 = _apply_schur(
+        bs, C, S === nothing ? _schur(bs, C) : S, r[1:m_eq], r[(m_eq + 1):end]
+    )
     return J' * [z1; z2]
 end
 
@@ -265,6 +268,13 @@ function _null_direction(∇f, A, C, ::Nothing, options, warm; bs=nothing)
     if options.dual_solver === :activeset
         W0 = warm === nothing ? nothing : warm.W
         d′, λ′, μ, W = project_feasible_direction(.-p, A, C; W0=W0, bs=bs)
+        # ξ_J = -d′: the dual QP gives d′ = -∇f - Aᵀλ′ - Cᵀμ′ (projection of
+        # -∇f onto the cone), so -d′ = ∇f + Aᵀλ′ + Cᵀμ′ is the paper's ξ_J
+        # with *the same multipliers* — the exact form the Lemma 4.1 merit
+        # identity ∇φ = αJ ξJ + αC ξC requires (an orthogonal re-projection
+        # would only coincide when [A; C_W] is full row rank, and re-solves
+        # the same blocked system at extra cost).
+        ξJ = .-d′
     else
         λ0 = if warm === nothing || length(warm.λ) != size(A, 1)
             nothing
@@ -279,8 +289,11 @@ function _null_direction(∇f, A, C, ::Nothing, options, warm; bs=nothing)
         d′, λ′, μ, W = project_feasible_direction_pg(
             .-p, A, C; λ0=λ0, μ0=μ0, maxit=options.dual_solver_iters
         )
+        # The projected-gradient multipliers only approximate the dual-QP
+        # solution; take the exact orthogonal projection onto the null
+        # space of the returned working set.
+        ξJ = _null_space_projection(p, A, C[W, :]; bs=bs)
     end
-    ξJ = _null_space_projection(p, A, C[W, :]; bs=bs)
     return ξJ, λ′, μ, nothing, W
 end
 
@@ -487,7 +500,11 @@ function optimize!(w::NullSpaceWorkspace)
         # makes the merit identity ∇φ = αJ ξ_J + αC ξ_C exact (Lemma 4.1).
         DC = _stack(Jh, C)
         r = isempty(I) ? copy(h) : vcat(h, g[I])
-        ξC = (isempty(DC) || isempty(r)) ? zeros(n) : _gauss_newton(DC, r; bs=bs)
+        # The candidate Schur complement is shared by the Gauss–Newton step
+        # and the merit's S-application (both use DC = [Jh; C] over Ĩ_ε):
+        # built once per iterate.
+        SC = (bs === nothing || isempty(DC)) ? nothing : _schur(bs, C)
+        ξC = (isempty(DC) || isempty(r)) ? zeros(n) : _gauss_newton(DC, r; bs=bs, S=SC)
         ξC .+= _sd_range(m, x, sd)
         # Null-space step: the tangency set from the dual QP, then the
         # projection of ∇f onto its null space (formula (4.4)).
@@ -516,7 +533,7 @@ function optimize!(w::NullSpaceWorkspace)
         # S = (DC_Ĩ DC_Ĩᵀ)⁻¹ and Λ the dual-QP multipliers; ∇φ(x) = αJ ξJ + αC ξC.
         # The S-application is factorized once (sparse Cholesky) and reused
         # by the merit evaluations, so no dense normal matrix is formed.
-        applyS = _merit_S(DC; bs=bs)
+        applyS = _merit_S(DC; bs=bs, S=SC)
         Λvec = [λ; μI]
         CI_x = isempty(I) ? copy(h) : vcat(h, g[I])
         Λfull = _pad_sd_multipliers(sd, cand, Λ)
@@ -814,13 +831,15 @@ _sd_step_cap(sd, d, tol) = Inf
 # ridge-regularized normal equations (the paper's Remark 3.9 path), so no
 # dense normal matrix is ever formed; the factor is built once per
 # iterate and reused by the merit evaluations.
-function _merit_S(DC::AbstractMatrix; bs=nothing)
+function _merit_S(DC::AbstractMatrix; bs=nothing, S=nothing)
     if isempty(DC)
         return v -> v
     elseif bs !== nothing
         m_eq = size(bs.Jh, 1)
         C = DC[(m_eq + 1):end, :]
-        S = _schur(bs, C)   # built once; reused by every merit evaluation
+        # Built once (or shared with the Gauss–Newton step) and reused by
+        # every merit evaluation.
+        S = S === nothing ? _schur(bs, C) : S
         return v -> begin
             z1, z2 = _apply_schur(bs, C, S, v[1:m_eq], v[(m_eq + 1):end])
             [z1; z2]
@@ -858,13 +877,15 @@ end
 # constraints) are limited.
 function _scalar_step_cap(h, Jh, g, Jg, I, d, tol; θ=0.5)
     cap = Inf
+    rd = Jh * d
     for i in eachindex(h)
-        r = dot(Jh[i, :], d)
+        r = rd[i]
         h[i] * r > 0 || continue
         cap = min(cap, θ * max(abs(h[i]), 0.1 * tol.infeas) / abs(r))
     end
+    rg = Jg * d
     for i in I
-        r = dot(Jg[i, :], d)
+        r = rg[i]
         g[i] * r > 0 || continue
         cap = min(cap, θ * max(abs(g[i]), 0.1 * tol.infeas) / abs(r))
     end
