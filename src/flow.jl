@@ -937,6 +937,7 @@ function optimize!(w::NullSpaceWorkspace)
         hvals = zeros(length(hrows))
         n9 = jstate.n9
         neq = jstate.nrows - n9
+        ρ = 1.0
         for _ in 1:50
             info = dirfun(x)
             info.sd !== nothing && break
@@ -952,9 +953,7 @@ function optimize!(w::NullSpaceWorkspace)
             end
             W = info.W
             m_eq = size(info.Jh, 1)
-            M = _stack(info.Jh, info.Jg[info.I[W], :])
-            isempty(M) && break
-            r = vcat(info.h, info.g[info.I[W]])
+            (m_eq == 0 && isempty(W)) && break
             # The Lagrangian multipliers in the evaluator's row order
             # (inequalities first, then equalities); the screened-out rows
             # carry zero multipliers and the box rows have no Hessian term
@@ -982,16 +981,20 @@ function optimize!(w::NullSpaceWorkspace)
             H = sparse(hrows, hcols, hvals, n, n)
             Hs = Symmetric(H, :L)
             δ0 = 1e-6 * max(maximum(abs, diag(Hs); init=0.0), 1.0)
-            mK = m_eq + length(W)
-            rhs = vcat(.-info.∇f, .-r)
-            ρ =
+            # The exact-penalty weight grows adaptively: it must dominate
+            # the KKT multipliers so the merit prices the constraint drift
+            # of the Newton step (the dual-QP multipliers alone do not —
+            # the flow's endpoint is not a KKT point). Updated from the
+            # KKT solution's own multiplier estimates.
+            ρ = max(
+                ρ,
                 1.0 +
-                max(maximum(abs, info.λ; init=0.0), maximum(abs, info.μfull; init=0.0))
-            # The trial's violation is bounded: the polish may improve the
-            # objective but must not trade away feasibility — a step that
-            # grows the violation beyond the tolerance floor (constraints
-            # outside the active set drifting) is rejected, so the endpoint
-            # stays at least as feasible as the flow left it.
+                max(maximum(abs, info.λ; init=0.0), maximum(abs, info.μfull; init=0.0)),
+            )
+            # A tight bound: the polish may improve the objective but must
+            # not trade away feasibility — each accepted step keeps the
+            # violation at the tolerance floor, so the endpoint stays as
+            # feasible as the flow left it.
             viol_bound = max(tol.infeas, viol)
             ψ = xt -> begin
                 fxt, violt = final_eval(xt)
@@ -1005,21 +1008,59 @@ function optimize!(w::NullSpaceWorkspace)
             # nonconvex problem is indefinite, and a raw Newton direction
             # can be an ascent direction for the exact-penalty merit; the
             # damping grows until the step descends (recovering the plain
-            # gradient direction in the limit). If no damping level
-            # descends (constraints outside the active set blocking the
-            # step), the polish stops and leaves the endpoint untouched.
+            # gradient direction in the limit).
             for lvl in 0:8
                 δ = δ0 * 10.0^lvl
-                K = [Hs + δ * sparse(I, n, n) M'; M spzeros(mK, mK)]
-                dν = zeros(n + mK)
+                # The QP subproblem of the SQP step: minimize
+                # ½ dᵀ(H + δI)d + ∇fᵀd subject to the linearized
+                # equalities and candidate inequalities, solved by an
+                # active-set loop over the KKT systems. The working set
+                # starts from the dual QP's and adapts (drop rows with
+                # negative multipliers, add the most violated candidate
+                # row) until the linearized constraints hold; the actual
+                # step then drifts only through second-order curvature,
+                # which the exact penalty prices.
+                W_qp = copy(W)
                 ok = true
-                try
-                    dν = K \ rhs
-                catch
-                    ok = false
+                d_qp = zeros(n)
+                ν_qp = zeros(0)
+                for _ in 1:100
+                    mW = length(W_qp)
+                    M_qp = _stack(info.Jh, info.Jg[info.I[W_qp], :])
+                    isempty(M_qp) && (ok = false; break)
+                    r_qp = vcat(info.h, info.g[info.I[W_qp]])
+                    mKq = m_eq + mW
+                    Kq = [Hs + δ * sparse(I, n, n) M_qp'; M_qp spzeros(mKq, mKq)]
+                    dν = zeros(n + mKq)
+                    try
+                        dν = Kq \ vcat(.-info.∇f, .-r_qp)
+                    catch
+                        ok = false
+                        break
+                    end
+                    d_qp = dν[1:n]
+                    ν_qp = dν[(n + 1):end]
+                    if mW > 0
+                        j = argmin(@view ν_qp[(m_eq + 1):end])
+                        if ν_qp[m_eq + j] < -1e-10
+                            deleteat!(W_qp, j)
+                            continue
+                        end
+                    end
+                    # The linearized values of the candidate rows at x + d:
+                    # the most violated one joins the working set.
+                    iw, _ = _most_violated((info.Jg * d_qp .+ info.g)[info.I], 1e-10)
+                    iw == 0 && break
+                    iw in W_qp && break
+                    push!(W_qp, iw)
                 end
                 ok || break
-                d = dν[1:n]
+                d = d_qp
+                # The exact-penalty weight is anchored to the dual QP's
+                # multipliers (stable) — the KKT multipliers of the damped
+                # system at a non-KKT point explode (10²–10³) and would
+                # freeze the polish — and the tight violation bound below
+                # does the drift control the penalty cannot.
                 t = 1.0
                 for _ in 1:options.max_step_trials
                     ψt, violt = ψ(x .+ t .* d)
