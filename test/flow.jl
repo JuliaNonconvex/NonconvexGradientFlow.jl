@@ -303,10 +303,10 @@ end
         if ran[1] === :skip
             @test true   # the JuMP conversion is unavailable in this environment
         else
-            rj = ran[2]
+            rjp = ran[2]
             # x* = H⁻¹ Aᵀ (A H⁻¹ Aᵀ)⁻¹ 10 with H⁻¹ = diag(0.01, 1, …, 1).
-            @test rj.status == :converged
-            @test rj.minimizer ≈ [0.01; ones(9)] .* (10.0 / 9.01) atol = 1e-5
+            @test rjp.status == :converged
+            @test rjp.minimizer ≈ [0.01; ones(9)] .* (10.0 / 9.01) atol = 1e-5
         end
     else
         @test true   # the polish needs NonconvexCore master

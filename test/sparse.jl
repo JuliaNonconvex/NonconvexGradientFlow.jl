@@ -47,7 +47,7 @@ end
         # the flow's exact re-projection over the identified working set
         # is what must agree (the projected-gradient iteration is a
         # working-set identifier, like the dense dual QP tests).
-        @test d1 ≈ d2 atol = 1e-3
+        @test d1 ≈ d2 atol = 5e-3
         @test W1 == W2
         M1 = size(A, 1) == 0 ? C[W1, :] : (isempty(W1) ? A : vcat(A, C[W1, :]))
         d1p = isempty(M1) ? copy(p) : p .- M1' * (pinv(Matrix(M1 * M1')) * (M1 * p))

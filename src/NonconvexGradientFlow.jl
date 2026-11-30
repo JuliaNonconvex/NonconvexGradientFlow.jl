@@ -33,7 +33,7 @@ module NonconvexGradientFlow
 
 export NullSpaceAlg, NullSpaceOptions, NullSpaceResult
 
-using Reexport, Parameters, LinearAlgebra, SparseArrays
+using Reexport, Parameters, LinearAlgebra, SparseArrays, Random
 @reexport using NonconvexCore
 using NonconvexCore:
     VecModel,

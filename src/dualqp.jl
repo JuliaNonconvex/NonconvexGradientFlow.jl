@@ -340,7 +340,9 @@ function project_feasible_direction_pg(
         # backstop (it rejects any step violating the quadratic bound).
         ma = size(A, 1)
         m = ma + size(C, 1)
-        v = randn(m)
+        # A fixed seed keeps the Lipschitz estimate (and hence the whole
+        # :projected path) deterministic.
+        v = randn(MersenneTwister(42), m)
         v ./= max(norm(v), 1e-30)
         est = 0.0
         for _ in 1:300

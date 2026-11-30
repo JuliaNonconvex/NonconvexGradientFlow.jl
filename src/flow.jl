@@ -874,7 +874,7 @@ function optimize!(w::NullSpaceWorkspace)
                         θ_eff[] = min(θ_eff[] * 2, 8 * options.step_safety)
                         stall_count[] = 0
                         viol_best[] = Inf
-                    elseif f_stall_count[] >= 50
+                    elseif viol_best[] <= 1.0 && f_stall_count[] >= 50
                         tail_mode[] = true
                         tail_αC[] = options.αC
                         tail_αJ[] = options.αJ
@@ -987,11 +987,17 @@ function optimize!(w::NullSpaceWorkspace)
             ρ =
                 1.0 +
                 max(maximum(abs, info.λ; init=0.0), maximum(abs, info.μfull; init=0.0))
+            # The trial's violation is bounded: the polish may improve the
+            # objective but must not trade away feasibility — a step that
+            # grows the violation beyond the tolerance floor (constraints
+            # outside the active set drifting) is rejected, so the endpoint
+            # stays at least as feasible as the flow left it.
+            viol_bound = max(tol.infeas, viol)
             ψ = xt -> begin
                 fxt, violt = final_eval(xt)
-                fxt + ρ * violt
+                (fxt + ρ * violt, violt)
             end
-            ψx = ψ(x)
+            ψx, _ = ψ(x)
             acc = false
             d_acc = zeros(n)
             t_acc = 0.0
@@ -1016,7 +1022,8 @@ function optimize!(w::NullSpaceWorkspace)
                 d = dν[1:n]
                 t = 1.0
                 for _ in 1:options.max_step_trials
-                    if ψ(x .+ t .* d) < ψx
+                    ψt, violt = ψ(x .+ t .* d)
+                    if ψt < ψx && violt <= viol_bound
                         acc = true
                         d_acc = d
                         t_acc = t
@@ -1031,6 +1038,7 @@ function optimize!(w::NullSpaceWorkspace)
         end
         fx = info.fx
         viol = info.viol
+        ξJ = info.ξJ
     end
 
     convstate = ConvergenceState{Float64}(;
