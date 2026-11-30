@@ -926,6 +926,7 @@ function optimize!(w::NullSpaceWorkspace)
     # ------------------------------------------------------------------
     if jstate !== nothing &&
         obj !== nothing &&
+        options.polish &&
         status in (:max_iter, :stalled) &&
         info !== nothing &&
         info.sd === nothing &&
@@ -1027,7 +1028,7 @@ function optimize!(w::NullSpaceWorkspace)
                 for _ in 1:100
                     mW = length(W_qp)
                     M_qp = _stack(info.Jh, info.Jg[info.I[W_qp], :])
-                    isempty(M_qp) && (ok = false; break)
+                    isempty(M_qp) && (ok=false; break)
                     r_qp = vcat(info.h, info.g[info.I[W_qp]])
                     mKq = m_eq + mW
                     Kq = [Hs + δ * sparse(I, n, n) M_qp'; M_qp spzeros(mKq, mKq)]

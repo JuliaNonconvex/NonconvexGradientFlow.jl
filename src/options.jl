@@ -55,8 +55,14 @@ Options for [`NullSpaceAlg`](@ref):
   `:projected` (a projected-gradient iteration on the dual).
 - `dual_solver_iters = 2000`: the iteration cap of the `:projected` dual
   solver and of the conic dual QP of the SDP extension.
-- `preconditioner = :none`: the metric of the null-space step. `:lbfgs`
-  applies a limited-memory BFGS inverse-Hessian approximation to the
+- `polish = true`: after the flow stops, run the endpoint Newton polish on
+  JuMP-converted models with the shared evaluator's Lagrangian Hessian:
+  active-set SQP steps (QP subproblems over the linearized equalities and
+  candidate inequalities, solved on the KKT systems) with an
+  exact-penalty line search whose violation bound keeps the endpoint
+  feasible to tolerance. Any failure leaves the flow's endpoint
+  untouched. `false` disables it.
+- `preconditioner = :none`: the metric of the null-space step. `:lbfgs`  applies a limited-memory BFGS inverse-Hessian approximation to the
   reduced gradient `ξ_J` (curvature pairs on the null-space displacement
   and the change of `ξ_J`, taken only across steps with a stable working
   set), making the objective descent quasi-Newton — the paper's flow with
@@ -119,6 +125,7 @@ mutable struct NullSpaceOptions
     dual_solver::Symbol
     dual_solver_iters::Int
     preconditioner::Symbol
+    polish::Bool
     objective_scale::Symbol
     step_safety::Float64
     tail_Δt::Union{Nothing,Float64}
@@ -141,6 +148,7 @@ function NullSpaceOptions(;
     dual_solver=:activeset,
     dual_solver_iters=2000,
     preconditioner=:none,
+    polish=true,
     objective_scale=:auto,
     step_safety=0.5,
     tail_Δt=0.05,
@@ -183,6 +191,7 @@ function NullSpaceOptions(;
         dual_solver,
         dual_solver_iters,
         preconditioner,
+        polish,
         objective_scale,
         Float64(step_safety),
         tail_Δt === nothing ? nothing : Float64(tail_Δt),

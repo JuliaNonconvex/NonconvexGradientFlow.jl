@@ -41,6 +41,27 @@ Semidefinite constraints are supported when
 [NonconvexSemidefinite.jl](https://github.com/JuliaNonconvex/NonconvexSemidefinite.jl)
 is loaded (conic dual QP over the tangent cone of the PSD cone).
 
+## Benchmark: pglib-opf (Rosetta AC-OPF)
+
+Default options on the PGLib AC-OPF cases (JuMP-converted models, flat
+start), vs Ipopt:
+
+| Case | status | objective | violation | time | Ipopt |
+|---|---|---|---|---|---|
+| case5 | `:converged` | 17551.89 | 1.1e-7 | 15 s | 17551.89 |
+| case14 | `:converged` | 2178.08 | 6.8e-10 | 1 s | 2178.08 |
+| case118 | `:max_iter` | 97247.7 | 1.1e-7 | 71 s | 129660 (flow finds a better local optimum) |
+| case300 | `:max_iter` | 567272 | 1.0e-5 | 315 s | 565220 (+0.36%) |
+| case1354_pegase | `:max_iter` | 1.2644e6 | 1.9e-5 | ~100 min | 1.2611e6 / 1.3e-8 / 193 s |
+
+The large cases end at feasible, near-Ipopt-quality points; the
+stationarity residual (the flow's convergence certificate) crawls near
+the boundary and is currently closed only partially by the endpoint
+Newton polish (`polish = true`), which drives it down while keeping the
+violation within tolerance. The published global optima (e.g.
+~1.164e6 for case1354_pegase) are not reached from the flat start by
+either solver.
+
 See the [documentation](https://julianonconvex.github.io/NonconvexGradientFlow.jl/dev/)
 for the quick start, options, theory and the semidefinite extension.
 
