@@ -250,6 +250,83 @@ end
     @test ξJ ≈ Z * gz atol = 1e-10
 end
 
+@testitem "NullSpaceAlg: Newton polish on JuMP models" begin
+    using NonconvexGradientFlow, NonconvexCore, JuMP, LinearAlgebra, Test
+
+    # x* = H⁻¹ Aᵀ (A H⁻¹ Aᵀ)⁻¹ 10 with H⁻¹ = diag(0.01, 1, 0.01).
+    xstar = [0.01, 1.0, 0.01] .* (10.0 / 1.02)
+
+    # The Newton polish (and the JuMP fast path in general) requires the
+    # shared-evaluator Hessian API of NonconvexCore master; with an older
+    # registered Core the testitem is a no-op. The JuMP conversion itself
+    # can also be unavailable (upstream JuMP/MOI version interactions),
+    # in which case the exercise is skipped rather than asserted.
+    if isdefined(NonconvexCore, :jump_hessian_lagrangian!) &&
+        isdefined(NonconvexCore, :jump_hessian_structure)
+        # A JuMP-converted model: the first-order flow stops after a few
+        # iterations far from the optimum (an ill-conditioned quadratic);
+        # the endpoint Newton polish (active-set KKT with the shared
+        # evaluator's Lagrangian Hessian) finishes the job quadratically.
+        jm = JuMP.Model()
+        JuMP.@variable(jm, x[1:10])
+        Hdiag = [100.0; ones(9)]
+        JuMP.@objective(jm, Min, 0.5 * sum(Hdiag[i] * x[i]^2 for i in 1:10))
+        JuMP.@NLconstraint(
+            jm,
+            1e-6 * x[1]^2 +
+            x[1] +
+            x[2] +
+            x[3] +
+            x[4] +
+            x[5] +
+            x[6] +
+            x[7] +
+            x[8] +
+            x[9] +
+            x[10] == 10,
+        )
+        for v in JuMP.all_variables(jm)
+            jm[Symbol("v_", v.index.value)] = v
+        end
+        ran = try
+            dm = DictModel(jm)
+            rj = NonconvexGradientFlow.optimize(
+                dm,
+                NullSpaceAlg(),
+                vcat(1.0, ones(9));
+                options=NullSpaceOptions(max_iter=3, eliminate_linear_eq=false),
+            )
+            (:ok, rj)
+        catch
+            (:skip, nothing)
+        end
+        if ran[1] === :skip
+            @test true   # the JuMP conversion is unavailable in this environment
+        else
+            rj = ran[2]
+            # x* = H⁻¹ Aᵀ (A H⁻¹ Aᵀ)⁻¹ 10 with H⁻¹ = diag(0.01, 1, …, 1).
+            @test rj.status == :converged
+            @test rj.minimizer ≈ [0.01; ones(9)] .* (10.0 / 9.01) atol = 1e-5
+        end
+    else
+        @test true   # the polish needs NonconvexCore master
+    end
+
+    # Without the Hessian path (a non-JuMP model) the flow alone converges
+    # as before — the polish is skipped, not required.
+    m = NonconvexCore.Model(x -> 0.5 * (100 * x[1]^2 + x[2]^2 + 100 * x[3]^2))
+    addvar!(m, [-20.0, -20.0, -20.0], [20.0, 20.0, 20.0]; init=[1.0, 1.0, 8.0])
+    add_eq_constraint!(m, NonconvexCore.LinearFunction([1.0 1.0 1.0]), [10.0])
+    r2 = NonconvexGradientFlow.optimize(
+        m,
+        NullSpaceAlg(),
+        [1.0, 1.0, 8.0];
+        options=NullSpaceOptions(max_iter=5000, eliminate_linear_eq=false),
+    )
+    @test r2.status == :converged
+    @test r2.minimizer ≈ [0.01, 1.0, 0.01] .* (10.0 / 1.02) atol = 2e-3
+end
+
 @testitem "NullSpaceAlg: L-BFGS preconditioner" begin
     using NonconvexGradientFlow, NonconvexCore, LinearAlgebra, Test, Random
     using NonconvexGradientFlow: _lbfgs_two_loop

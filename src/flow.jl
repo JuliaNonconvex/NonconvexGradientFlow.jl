@@ -529,6 +529,15 @@ function optimize!(w::NullSpaceWorkspace)
                 φ=NaN,
                 mer=(x -> NaN),
                 Δt_cap=0.0,
+                ∇f=zeros(n),
+                h=h,
+                Jh=Jh,
+                g=g,
+                Jg=Jg,
+                kept_eq=kept_eq,
+                kept_g=kept_g,
+                I=Int[],
+                sd=nothing,
             )
         end
         sd = _sd_blocks(m, x, fcalls, options)
@@ -661,6 +670,15 @@ function optimize!(w::NullSpaceWorkspace)
             φ=φ,
             mer=mer,
             Δt_cap=Δt_cap,
+            ∇f=∇f,
+            h=h,
+            Jh=Jh,
+            g=g,
+            Jg=Jg,
+            kept_eq=kept_eq,
+            kept_g=kept_g,
+            I=I,
+            sd=sd,
         )
     end
 
@@ -710,6 +728,7 @@ function optimize!(w::NullSpaceWorkspace)
     fx = 0.0
     viol = Inf
     ξJ = zeros(n)
+    info = nothing
 
     for k in 1:options.max_iter
         info = dirfun(x)
@@ -892,6 +911,126 @@ function optimize!(w::NullSpaceWorkspace)
         if options.preconditioner === :lbfgs
             prev_bfgs[] = (Δt .* info.αJeff .* info.dJ, copy(ξJ), copy(W))
         end
+    end
+
+    # ------------------------------------------------------------------
+    # The endpoint Newton polish: the first-order flow stalls in a
+    # boundary layer near the feasible boundary (the stationarity residual
+    # crawls), so from a near-feasible endpoint a few Newton steps on the
+    # active-set KKT system drive the residual to the tolerance. The
+    # Lagrangian Hessian comes from the shared JuMP evaluator (the
+    # non-JuMP path has no Hessian machinery); semidefinite models are
+    # left to the extension's conic path. The polish is a refinement: any
+    # failure (singular KKT system, an unsuccessful line search, non-finite
+    # data) leaves the flow's endpoint untouched.
+    # ------------------------------------------------------------------
+    if jstate !== nothing &&
+        obj !== nothing &&
+        status in (:max_iter, :stalled) &&
+        info !== nothing &&
+        info.sd === nothing &&
+        isfinite(viol) &&
+        viol <= 1e-2 &&
+        isdefined(NonconvexCore, :jump_hessian_lagrangian!) &&
+        isdefined(NonconvexCore, :jump_hessian_structure)
+        hrows, hcols = NonconvexCore.jump_hessian_structure(jstate.m)
+        hvals = zeros(length(hrows))
+        n9 = jstate.n9
+        neq = jstate.nrows - n9
+        for _ in 1:50
+            info = dirfun(x)
+            info.sd !== nothing && break
+            isfinite(info.viol) || break
+            viol = info.viol
+            ξJp = info.ξJ
+            if max(norm(ξJp, Inf), viol) <= tol.kkt && viol <= tol.infeas
+                status = :converged
+                maxiter_reached = false
+                fx = info.fx
+                viol = info.viol
+                break
+            end
+            W = info.W
+            m_eq = size(info.Jh, 1)
+            M = _stack(info.Jh, info.Jg[info.I[W], :])
+            isempty(M) && break
+            r = vcat(info.h, info.g[info.I[W]])
+            # The Lagrangian multipliers in the evaluator's row order
+            # (inequalities first, then equalities); the screened-out rows
+            # carry zero multipliers and the box rows have no Hessian term
+            # (they are linear).
+            lam_eval = zeros(n9 + neq)
+            pos = 0
+            for k in 1:n9
+                if info.kept_g[k]
+                    pos += 1
+                    lam_eval[k] = info.μfull[pos]
+                end
+            end
+            pos = 0
+            for k in 1:neq
+                if info.kept_eq[k]
+                    pos += 1
+                    lam_eval[n9 + k] = info.λ[pos]
+                end
+            end
+            # The Hessian of the scaled Lagrangian: the objective term is
+            # scaled like the flow's (obj_factor = 1/fscale).
+            NonconvexCore.jump_hessian_lagrangian!(
+                jstate.m, hvals, x, 1.0 / fscale, lam_eval
+            )
+            H = sparse(hrows, hcols, hvals, n, n)
+            Hs = Symmetric(H, :L)
+            δ0 = 1e-6 * max(maximum(abs, diag(Hs); init=0.0), 1.0)
+            mK = m_eq + length(W)
+            rhs = vcat(.-info.∇f, .-r)
+            ρ =
+                1.0 +
+                max(maximum(abs, info.λ; init=0.0), maximum(abs, info.μfull; init=0.0))
+            ψ = xt -> begin
+                fxt, violt = final_eval(xt)
+                fxt + ρ * violt
+            end
+            ψx = ψ(x)
+            acc = false
+            d_acc = zeros(n)
+            t_acc = 0.0
+            # Levenberg-style escalation: the Lagrangian Hessian of a
+            # nonconvex problem is indefinite, and a raw Newton direction
+            # can be an ascent direction for the exact-penalty merit; the
+            # damping grows until the step descends (recovering the plain
+            # gradient direction in the limit). If no damping level
+            # descends (constraints outside the active set blocking the
+            # step), the polish stops and leaves the endpoint untouched.
+            for lvl in 0:8
+                δ = δ0 * 10.0^lvl
+                K = [Hs + δ * sparse(I, n, n) M'; M spzeros(mK, mK)]
+                dν = zeros(n + mK)
+                ok = true
+                try
+                    dν = K \ rhs
+                catch
+                    ok = false
+                end
+                ok || break
+                d = dν[1:n]
+                t = 1.0
+                for _ in 1:options.max_step_trials
+                    if ψ(x .+ t .* d) < ψx
+                        acc = true
+                        d_acc = d
+                        t_acc = t
+                        break
+                    end
+                    t /= 2
+                end
+                acc && break
+            end
+            acc || break
+            x = x .+ t_acc .* d_acc
+        end
+        fx = info.fx
+        viol = info.viol
     end
 
     convstate = ConvergenceState{Float64}(;
