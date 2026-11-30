@@ -1039,6 +1039,13 @@ function optimize!(w::NullSpaceWorkspace)
         fx = info.fx
         viol = info.viol
         ξJ = info.ξJ
+        # The reported multipliers and working set follow the polished
+        # point (the result maps them back to the original objective).
+        λ = info.λ
+        μI = info.μI
+        μfull = info.μfull
+        Λ = info.Λ
+        W = info.W
     end
 
     convstate = ConvergenceState{Float64}(;
