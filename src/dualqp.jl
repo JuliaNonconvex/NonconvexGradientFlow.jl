@@ -113,10 +113,31 @@ struct BlockedSolver{F}
     λ::Float64
 end
 
-function BlockedSolver(Jh::SparseMatrixCSC)
+function BlockedSolver(Jh::SparseMatrixCSC; cache=nothing)
     d = sum(abs2, Jh; dims=2)
     λ = 1e-12 * max(maximum(d; init=0.0), 1.0)
-    F = cholesky(Symmetric(Jh * Jh' + λ * sparse(I, size(Jh, 1), size(Jh, 1))))
+    A = Jh * Jh' + λ * sparse(I, size(Jh, 1), size(Jh, 1))
+    # The sparsity pattern of Jh Jhᵀ changes only when the row screening
+    # (or the Jacobian coloring) changes, which is rare relative to the
+    # iterate count: reuse CHOLMOD's symbolic factorization across
+    # constructions, redoing only the numeric factorization.
+    F =
+        if cache !== nothing &&
+            cache[] !== nothing &&
+            cache[][1] == A.colptr &&
+            cache[][2] == A.rowval
+            try
+                cholesky!(cache[][3], A; check=false)
+            catch
+                cholesky(Symmetric(A); check=false)
+            end
+        else
+            cholesky(Symmetric(A); check=false)
+        end
+    if cache !== nothing &&
+        (cache[] === nothing || cache[][1] !== A.colptr || cache[][2] !== A.rowval)
+        cache[] = (A.colptr, A.rowval, F)
+    end
     return BlockedSolver(F, Jh, λ)
 end
 

@@ -480,6 +480,7 @@ function optimize!(w::NullSpaceWorkspace)
     f_ring = zeros(200)         # sliding window of the last 200 objectives
     f_ring_i = Ref(0)
     θ_eff = Ref(options.step_safety)   # the (adaptively loosened) step safety
+    bs_cache = Ref{Union{Nothing,Tuple{Vector{Int64},Vector{Int64},Any}}}(nothing)
     s_bfgs = Vector{Vector{Float64}}()   # reduced-space L-BFGS pairs
     y_bfgs = Vector{Vector{Float64}}()
     prev_bfgs = Ref{Union{Nothing,Tuple{Vector{Float64},Vector{Float64},Vector{Int}}}}(
@@ -508,7 +509,7 @@ function optimize!(w::NullSpaceWorkspace)
         g, Jg, kept_g = _screen_rows(g, Jg)
         # The blocked solver for the equality block (factorized once per
         # direction evaluation; large models only).
-        bs = jstate === nothing ? nothing : BlockedSolver(Jh)
+        bs = jstate === nothing ? nothing : BlockedSolver(Jh; cache=bs_cache)
         # Non-finite model data (values or Jacobian) at this point: no
         # valid direction exists, and the sparse KKT solves would crash on
         # NaN. Return a zero direction with an infinite violation so the
@@ -852,9 +853,16 @@ function optimize!(w::NullSpaceWorkspace)
         if options.Δt === :adaptive && options.tail_Δt !== nothing
             if !tail_mode[]
                 vbr_i[] = vbr_i[] % 200 + 1
-                vprev = vbr[vbr_i[]]       # the best violation 200 steps ago
                 vbr[vbr_i[]] = viol_best[]
                 viol_best[] = min(viol_best[], viol_new)
+                # Far from the boundary (best violation above 5.0 — the
+                # gross-infeasibility regime where the safety cap can
+                # throttle the repair) the crawl is unambiguous: a shorter
+                # window and persistence detect it faster, so the
+                # safety-cap ramp fires sooner. Otherwise the longer
+                # window keeps the tuned behavior.
+                lag = viol_best[] > 5.0 ? 100 : 200
+                vprev = vbr[mod1(vbr_i[] - lag, 200)]
                 stalled = viol > 10 * tol.infeas && vprev > 0 && viol_best[] >= vprev * 0.9
                 stall_count[] = stalled ? stall_count[] + 1 : 0
                 f_ring_i[] = f_ring_i[] % 200 + 1
@@ -867,8 +875,8 @@ function optimize!(w::NullSpaceWorkspace)
                 f_stalled =
                     obj === nothing || abs(f_new - f_prev) <= 1e-3 * max(abs(f_prev), 1.0)
                 f_stall_count[] = f_stalled ? f_stall_count[] + 1 : 0
-                if stall_count[] >= 50
-                    if viol_best[] > 1.0 && θ_eff[] < 8 * options.step_safety
+                if stall_count[] >= (viol_best[] > 5.0 ? 20 : 50)
+                    if viol_best[] > 5.0 && θ_eff[] < 8 * options.step_safety
                         # Gross-infeasibility crawl: loosen the safety cap
                         # (the stall reference restarts under the new cap).
                         θ_eff[] = min(θ_eff[] * 2, 8 * options.step_safety)
