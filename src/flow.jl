@@ -940,6 +940,11 @@ function optimize!(w::NullSpaceWorkspace)
         info.sd === nothing &&
         isfinite(viol) &&
         viol <= 1e-2 &&
+        # The polish re-solves the (n + m_eq + |W|) KKT system per
+        # working-set change with a fresh factorization: fine at
+        # case300 scale, unboundedly expensive on the largest models
+        # (the blocked elimination of the polish's KKT is future work).
+        n + size(info.Jh, 1) <= 8000 &&
         isdefined(NonconvexCore, :jump_hessian_lagrangian!) &&
         isdefined(NonconvexCore, :jump_hessian_structure)
         hrows, hcols = NonconvexCore.jump_hessian_structure(jstate.m)
