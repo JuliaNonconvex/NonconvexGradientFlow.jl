@@ -387,6 +387,13 @@ function optimize!(w::NullSpaceWorkspace)
     @unpack model, x0, optimizer, options, callback = w
     tol = options.tol === nothing ? Tolerance() : options.tol
     m, x, mapz = _pre_eliminate(model, x0, options.eliminate_linear_eq)
+    # The linear-equality pre-pass re-composes the eliminated rows as
+    # zero-Jacobian artifacts in the reduced model; their (structural)
+    # feasibility is screened from the violation measure. On the plain
+    # path the unscreened values must be used: a genuinely violated
+    # constraint with a zero Jacobian row (e.g. a constant one) must
+    # never disappear from the feasibility check.
+    eliminated = mapz !== identity
     obj = m.objective
     n = length(m.box_min)
     fcalls = Ref(0)
@@ -502,18 +509,18 @@ function optimize!(w::NullSpaceWorkspace)
             J[(jstate.n9 + 1):end, :], gv[1:jstate.n9],
             J[1:jstate.n9, :]
         end
+        h_raw = h
         h, Jh, kept_eq = _screen_rows(h, Jh)
         gb, Jb = _box_rows(m, x)
-        g = vcat(g, gb)
+        g_raw = vcat(g, gb)
+        g = g_raw
         Jg = vcat(Jg, Jb)
         g, Jg, kept_g = _screen_rows(g, Jg)
-        # The blocked solver for the equality block (factorized once per
-        # direction evaluation; large models only).
-        bs = jstate === nothing ? nothing : BlockedSolver(Jh; cache=bs_cache)
         # Non-finite model data (values or Jacobian) at this point: no
         # valid direction exists, and the sparse KKT solves would crash on
         # NaN. Return a zero direction with an infinite violation so the
-        # step selection stalls gracefully.
+        # step selection stalls gracefully. (The check runs before the
+        # blocked-solver factorization, which would also crash on NaN.)
         if !(all(isfinite, h) && all(isfinite, g) && all(isfinite, Jh) && all(isfinite, Jg))
             return (
                 d=zeros(n),
@@ -541,8 +548,19 @@ function optimize!(w::NullSpaceWorkspace)
                 sd=nothing,
             )
         end
+        # The blocked solver for the equality block (factorized once per
+        # direction evaluation; large models only).
+        bs = jstate === nothing ? nothing : BlockedSolver(Jh; cache=bs_cache)
         sd = _sd_blocks(m, x, fcalls, options)
-        viol = _violation(h, g, _sd_violation(m, x, sd))
+        # The violation uses the *unscreened* values on the plain path: a
+        # violated constraint with a (numerically) zero Jacobian row must
+        # never disappear from the feasibility measure — the screening is
+        # only for the numerical systems. The eliminated path screens the
+        # transform's re-composed zero-Jacobian artifacts (their original
+        # feasibility holds structurally on the mapped subspace).
+        viol = _violation(
+            eliminated ? h : h_raw, eliminated ? g : g_raw, _sd_violation(m, x, sd)
+        )
         # Ĩ_ε: the constraints felt from a short distance (paper §4.1),
         # ε_i = tangency_tol * max(1, ‖∇g_i‖).
         ε = options.tangency_tol .* max.(1.0, _row_norms(Jg))
@@ -631,9 +649,9 @@ function optimize!(w::NullSpaceWorkspace)
         sdlin, sdquad = _sd_merit_terms(m, x, Λfull)
         φ =
             αJeff * fx +
-            dot(Λvec, CI_x) +
+            αJeff * dot(Λvec, CI_x) +
             (αCeff / 2) * dot(CI_x, applyS(CI_x)) +
-            sdlin +
+            αJeff * sdlin +
             (αCeff / 2) * sdquad
         mer = function (xt)
             fxt = obj === nothing ? 0.0 : obj(xt)
@@ -651,9 +669,9 @@ function optimize!(w::NullSpaceWorkspace)
             CIt = isempty(I) ? ht : vcat(ht, gscreened[I])
             sl, sq = _sd_merit_terms(m, xt, Λfull)
             return αJeff * fxt +
-                   dot(Λvec, CIt) +
+                   αJeff * dot(Λvec, CIt) +
                    (αCeff / 2) * dot(CIt, applyS(CIt)) +
-                   sl +
+                   αJeff * sl +
                    (αCeff / 2) * sq
         end
         return (
@@ -915,9 +933,11 @@ function optimize!(w::NullSpaceWorkspace)
         viol = viol_new
         warm = (; W=copy(W), λ=copy(λ), μ=copy(μI), Λ=Λ)
         # The tangent displacement of this step for the L-BFGS pairing
-        # (the Euler tangent component, whichever integrator ran).
+        # (the Euler tangent component, whichever integrator ran): the
+        # step moves along -dJ, so the curvature displacement carries the
+        # minus sign.
         if options.preconditioner === :lbfgs
-            prev_bfgs[] = (Δt .* info.αJeff .* info.dJ, copy(ξJ), copy(W))
+            prev_bfgs[] = (-Δt .* info.αJeff .* info.dJ, copy(ξJ), copy(W))
         end
     end
 
@@ -1025,6 +1045,18 @@ function optimize!(w::NullSpaceWorkspace)
             # gradient direction in the limit).
             for lvl in 0:8
                 δ = δ0 * 10.0^lvl
+                # The pivot H + δI: block-eliminate the KKT systems (the
+                # pivot is factorized once per damping level; the working
+                # set changes only redo the small candidate Schur). An
+                # indefinite pivot (damping not yet large enough) skips to
+                # the next level.
+                Aδ = Hs + δ * sparse(I, n, n)
+                Fδ = try
+                    cholesky(Symmetric(Aδ); check=false)
+                catch
+                    continue
+                end
+                issuccess(Fδ) || continue
                 # The QP subproblem of the SQP step: minimize
                 # ½ dᵀ(H + δI)d + ∇fᵀd subject to the linearized
                 # equalities and candidate inequalities, solved by an
@@ -1043,17 +1075,12 @@ function optimize!(w::NullSpaceWorkspace)
                     M_qp = _stack(info.Jh, info.Jg[info.I[W_qp], :])
                     isempty(M_qp) && (ok=false; break)
                     r_qp = vcat(info.h, info.g[info.I[W_qp]])
-                    mKq = m_eq + mW
-                    Kq = [Hs + δ * sparse(I, n, n) M_qp'; M_qp spzeros(mKq, mKq)]
-                    dν = zeros(n + mKq)
                     try
-                        dν = Kq \ vcat(.-info.∇f, .-r_qp)
+                        d_qp, ν_qp = _kkt_blocked_solve(Fδ, M_qp, .-info.∇f, .-r_qp)
                     catch
                         ok = false
                         break
                     end
-                    d_qp = dν[1:n]
-                    ν_qp = dν[(n + 1):end]
                     if mW > 0
                         j = argmin(@view ν_qp[(m_eq + 1):end])
                         if ν_qp[m_eq + j] < -1e-10
@@ -1217,17 +1244,18 @@ function _merit_S(DC::AbstractMatrix; bs=nothing, S=nothing)
         # (DC DCᵀ = R₁ᵀ R₁). Rank-deficient blocks fall back to a cached
         # pseudo-inverse (matvec only).
         m = size(DC, 1)
-        F = qr(Matrix(DC'))
-        R = Matrix(F.R)
-        r1 = R[1:m, 1:m]
-        dmax = maximum(abs, diag(r1); init=1.0)
-        healthy = size(DC, 2) >= m && all(i -> abs(r1[i, i]) > 1e-12 * max(dmax, 1.0), 1:m)
-        if healthy
-            return v -> r1 \ (r1' \ v)
-        else
-            Sd = pinv(DC * DC')
-            return v -> Sd * v
+        n2 = size(DC, 2)
+        if m <= n2
+            F = qr(Matrix(DC'))
+            R = Matrix(F.R)
+            r1 = R[1:m, 1:m]
+            dmax = maximum(abs, diag(r1); init=1.0)
+            if all(i -> abs(r1[i, i]) > 1e-12 * max(dmax, 1.0), 1:m)
+                return v -> r1 \ (r1' \ v)
+            end
         end
+        Sd = pinv(DC * DC')
+        return v -> Sd * v
     end
 end
 

@@ -327,6 +327,34 @@ end
     @test r2.minimizer ≈ [0.01, 1.0, 0.01] .* (10.0 / 1.02) atol = 2e-3
 end
 
+@testitem "NullSpaceAlg: infeasibility is never hidden by row screening" begin
+    using NonconvexGradientFlow, NonconvexCore, LinearAlgebra, Test
+    using NonconvexGradientFlow: _merit_S
+
+    # A constant violated equality has a (numerically) zero Jacobian row:
+    # the screening for the numerical systems must not remove it from the
+    # feasibility measure (the plain path; the linear-elimination pre-pass
+    # assumes consistent systems and is disabled here).
+    m = Model(x -> sum(abs2, x .- 1.0))
+    addvar!(m, [-2.0, -2.0], [2.0, 2.0]; init=[0.0, 0.0])
+    add_eq_constraint!(m, LinearFunction(zeros(1, 2)), [1.0])   # 0 == 1
+    r = optimize(
+        m,
+        NullSpaceAlg(),
+        [0.0, 0.0];
+        options=NullSpaceOptions(max_iter=500, eliminate_linear_eq=false),
+    )
+    @test r.status !== :converged
+    @test r.violation_history[end] >= 1.0
+
+    # The dense merit operator must not index past the variable count for
+    # overdetermined (m > n) candidate blocks.
+    DC = [1.0 0.0; 0.0 1.0; 1.0 1.0]
+    S = _merit_S(DC)
+    y = [1.0, 2.0, 3.0]
+    @test all(isfinite, S(y))
+end
+
 @testitem "NullSpaceAlg: L-BFGS preconditioner" begin
     using NonconvexGradientFlow, NonconvexCore, LinearAlgebra, Test, Random
     using NonconvexGradientFlow: _lbfgs_two_loop

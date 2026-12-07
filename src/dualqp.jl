@@ -233,6 +233,30 @@ end
 # (each term of S restricts exactly to the remaining rows).
 _schur_delete!(S::Matrix{Float64}, j::Int) = S[1:(size(S, 1)) .!= j, 1:(size(S, 2)) .!= j]
 
+# The Schur complement of a generic blocked KKT system [A M'; M 0] with
+# a factorized symmetric positive-definite pivot A: S = M A⁻¹ M', built
+# with chunked batched solves (like `_schur`).
+function _kkt_schur(F, M::AbstractMatrix)
+    m = size(M, 1)
+    S = Matrix{Float64}(undef, m, m)
+    b = 64
+    for j0 in 1:b:m
+        j1 = min(j0 + b - 1, m)
+        Y = F \ Matrix(M[j0:j1, :])'    # n × k, batched
+        S[:, j0:j1] .= M * Y            # m × k
+    end
+    return S
+end
+
+# Solve [A M'; M 0][d; ν] = [b1; b2] by block elimination with the
+# factorized pivot A: z = A⁻¹b1, ν = S⁻¹(Mz - b2), d = z - A⁻¹(M'ν).
+function _kkt_blocked_solve(F, M::AbstractMatrix, b1::AbstractVector, b2::AbstractVector)
+    z = F \ b1
+    ν = _kkt_schur(F, M) \ (M * z .- b2)
+    d = z .- F \ (M' * ν)
+    return d, ν
+end
+
 # The row of C d violating C d ≤ 0 the most (or nothing).
 function _most_violated(Cd::AbstractVector, tol::Real)
     idx = findall(>(tol), Cd)
