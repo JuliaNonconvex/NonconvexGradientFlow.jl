@@ -386,6 +386,10 @@ _sd_range(m::VecModel, x, ::Nothing) = zeros(length(m.box_min))
 function optimize!(w::NullSpaceWorkspace)
     @unpack model, x0, optimizer, options, callback = w
     tol = options.tol === nothing ? Tolerance() : options.tol
+    # The linear-elimination pre-pass derives its reduced starting point
+    # from the model's own init; the user's x0 must be honored (the
+    # workspace's converted VecModel is private to this solve).
+    model.init .= float.(x0)
     m, x, mapz = _pre_eliminate(model, x0, options.eliminate_linear_eq)
     # The linear-equality pre-pass re-composes the eliminated rows as
     # zero-Jacobian artifacts in the reduced model; their (structural)
@@ -832,7 +836,12 @@ function optimize!(w::NullSpaceWorkspace)
                     break
                 end
             end
-            t == 0.0 ? t0 / 2^(options.max_step_trials - 1) : t
+            # A step is taken only when a trial decreases the merit: if
+            # every trial fails, the direction is not a descent direction
+            # for the frozen merit (stale model or weights) and the step
+            # is skipped — the stall detection then handles the situation
+            # instead of accepting an ascent move.
+            t == 0.0 ? 0.0 : t
         else
             Float64(options.Δt)
         end
@@ -844,6 +853,16 @@ function optimize!(w::NullSpaceWorkspace)
         f_new, viol_new = final_eval(x_new)
         if !(isfinite(f_new) && isfinite(viol_new))
             while !(isfinite(f_new) && isfinite(viol_new)) && Δt > 1e-14
+                Δt /= 2
+                x_new = step_with(x, d, Δt)
+                f_new, viol_new = final_eval(x_new)
+            end
+        end
+        # The actual Heun endpoint must descend the merit too: the size
+        # selection used the Euler predictor, and the averaged step can
+        # fail it on curved merit landscapes.
+        if options.integrator === :heun && Δt > 0
+            while mer(x_new) >= φ && Δt > 1e-14 && isfinite(f_new) && isfinite(viol_new)
                 Δt /= 2
                 x_new = step_with(x, d, Δt)
                 f_new, viol_new = final_eval(x_new)
@@ -1226,6 +1245,12 @@ _sd_step_cap(sd, d, tol) = Inf
 function _merit_S(DC::AbstractMatrix; bs=nothing, S=nothing)
     if isempty(DC)
         return v -> v
+    elseif DC isa SparseMatrixCSC && size(DC, 1) <= 500
+        # Small candidate blocks: the dense rank-revealing path (the
+        # ridge-regularized sparse solves amplify the near-null
+        # directions of degenerate stacks, blowing up the merit on
+        # linearly dependent rows).
+        return _merit_S(Matrix(DC))
     elseif bs !== nothing
         m_eq = size(bs.Jh, 1)
         C = DC[(m_eq + 1):end, :]

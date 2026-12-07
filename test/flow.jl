@@ -201,6 +201,21 @@ end
     # The result lives in the original variable space.
     @test length(r_on.minimizer) == 4
     @test abs(sum(r_on.minimizer) - 4.0) < 1e-4
+
+    # The pre-pass must honor the user's starting point, not the model's
+    # own init: on a symmetric nonconvex problem the start decides which
+    # boundary optimum is found.
+    m2 = Model(x -> -(x[1] - 1.5)^2 - (x[2] - 1.5)^2)
+    addvar!(m2, [0.0, 0.0], [2.0, 2.0]; init=[1.9, 0.1])
+    add_eq_constraint!(m2, LinearFunction([1.0 1.0]), [2.0])
+    r2 = optimize(
+        m2,
+        NullSpaceAlg(),
+        [0.1, 1.9];
+        options=NullSpaceOptions(max_iter=5000, eliminate_linear_eq=true),
+    )
+    @test r2.minimizer[1] < 0.2   # near [0, 2], from the user start
+    @test r2.minimizer[2] > 1.8
 end
 
 @testitem "NullSpaceAlg: feasibility-only flow" begin
