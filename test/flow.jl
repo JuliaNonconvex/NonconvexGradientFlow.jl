@@ -348,19 +348,21 @@ end
 
     # A constant violated equality has a (numerically) zero Jacobian row:
     # the screening for the numerical systems must not remove it from the
-    # feasibility measure (the plain path; the linear-elimination pre-pass
-    # assumes consistent systems and is disabled here).
+    # feasibility measure. An inconsistent linear system must also skip
+    # the linear-elimination pre-pass (which assumes consistency).
     m = Model(x -> sum(abs2, x .- 1.0))
     addvar!(m, [-2.0, -2.0], [2.0, 2.0]; init=[0.0, 0.0])
     add_eq_constraint!(m, LinearFunction(zeros(1, 2)), [1.0])   # 0 == 1
-    r = optimize(
-        m,
-        NullSpaceAlg(),
-        [0.0, 0.0];
-        options=NullSpaceOptions(max_iter=500, eliminate_linear_eq=false),
-    )
-    @test r.status !== :converged
-    @test r.violation_history[end] >= 1.0
+    for elim in (false, true)
+        r = optimize(
+            m,
+            NullSpaceAlg(),
+            [0.0, 0.0];
+            options=NullSpaceOptions(max_iter=500, eliminate_linear_eq=elim),
+        )
+        @test r.status !== :converged
+        @test r.violation_history[end] >= 1.0
+    end
 
     # The dense merit operator must not index past the variable count for
     # overdetermined (m > n) candidate blocks.

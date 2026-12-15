@@ -102,8 +102,16 @@ function _pre_eliminate(model::VecModel, x0::AbstractVector, flag::Bool)
     flag || return model, copy(x0), identity
     all_intervals = all(v -> v.set isa Interval, model.set_variables)
     isempty(model.set_constraints.fs) && all_intervals || return model, copy(x0), identity
-    NonconvexCore._linear_equality_rows(model) === nothing &&
+    rows = NonconvexCore._linear_equality_rows(model)
+    rows === nothing && return model, copy(x0), identity
+    # An inconsistent linear system (no x satisfies A x = rhs) cannot be
+    # eliminated: the pre-pass assumes consistency and would hide the
+    # constant violation. Skip it so the flow reports the violation.
+    A, rhs = rows
+    xls = A \ rhs
+    if norm(A * xls - rhs, Inf) > 1e-8 * max(norm(rhs, Inf), 1.0)
         return model, copy(x0), identity
+    end
     rm, z0, mapz = NonconvexCore.nullspace_transform(model)
     return rm, z0, mapz
 end
