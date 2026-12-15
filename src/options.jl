@@ -218,7 +218,14 @@ The result of a [`NullSpaceAlg`](@ref) optimization:
 - `active_sets`: the last inequality working set (the tangency set),
 - `violation_history`: the maximum violation at each iteration,
 - `flow_time`: the total (discrete) flow time `Σ Δt`,
-- `status`: `:converged`, `:max_iter` or `:stalled`.
+- `status`: `:converged`, `:max_iter`, `:stalled` or `:invalid` (the
+  model evaluated non-finitely). Convergence is assessed by the
+  independent KKT certificate at the returned point (stationarity from
+  the multipliers, complementarity, dual feasibility and the unscreened
+  primal violation), honoring the convergence criteria passed to
+  `optimize` (`KKTCriteria`, `ScaledKKTCriteria`, `IpoptCriteria` or
+  `GenericCriteria`); the workspace's `convstate` reports the residuals
+  in original units.
 """
 struct NullSpaceResult{M1,M2,R,TR,MU,AS,VH} <: AbstractResult
     minimizer::M1

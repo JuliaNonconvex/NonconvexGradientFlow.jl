@@ -385,6 +385,7 @@ _sd_range(m::VecModel, x, ::Nothing) = zeros(length(m.box_min))
 
 function optimize!(w::NullSpaceWorkspace)
     @unpack model, x0, optimizer, options, callback = w
+    convcriteria = w.convcriteria
     tol = options.tol === nothing ? Tolerance() : options.tol
     # The linear-elimination pre-pass derives its reduced starting point
     # from the model's own init; the user's x0 must be honored (the
@@ -752,13 +753,16 @@ function optimize!(w::NullSpaceWorkspace)
     viol = Inf
     ξJ = zeros(n)
     info = nothing
+    x_last = copy(x)        # the previous accepted iterate (last-step changes)
+    fx_last = 0.0
+    Δx_last = Inf
 
     for k in 1:options.max_iter
         info = dirfun(x)
         if !isfinite(info.viol)
             # The model evaluates non-finitely at the current iterate:
             # no valid direction exists.
-            status = :stalled
+            status = :invalid
             maxiter_reached = false
             break
         end
@@ -802,12 +806,37 @@ function optimize!(w::NullSpaceWorkspace)
 
         # Convergence assessment on the CURRENT iterate (the reported
         # minimizer is the point where the KKT conditions hold, not the
-        # point one step past it).
-        kkt_res = obj === nothing ? viol : max(norm(ξJ, Inf), viol)
+        # point one step past it). The certificate is independent of the
+        # flow's ξJ: the stationarity is recomputed from the multipliers
+        # and Jacobians, plus complementarity and dual feasibility; the
+        # tolerances are interpreted in the scaled space (see
+        # NullSpaceOptions).
+        cert = _kkt_certificate(
+            info.∇f,
+            info.Jh,
+            info.λ,
+            info.Jg,
+            info.μfull,
+            info.g,
+            viol;
+            ξJ=info.ξJ,
+            conic=info.sd !== nothing,
+        )
         converged = if obj === nothing
             viol <= tol.infeas
+        elseif convcriteria isa GenericCriteria
+            (iter > 0) &&
+                (
+                    Δx_last < tol.x ||
+                    abs(fx - fx_last) * fscale < tol.fabs ||
+                    abs(fx - fx_last) * fscale < tol.frel * abs(fx * fscale)
+                ) &&
+                viol <= tol.infeas
         else
-            (kkt_res <= tol.kkt && viol <= tol.infeas)
+            cert.stationarity <= tol.kkt &&
+                cert.complementarity <= tol.kkt &&
+                cert.dual <= tol.kkt &&
+                viol <= tol.infeas
         end
         if converged
             status = :converged
@@ -942,11 +971,17 @@ function optimize!(w::NullSpaceWorkspace)
         if stalled
             status = :stalled
             maxiter_reached = false
+            x_last = x
+            fx_last = fx
+            Δx_last = Δx
             x = x_new
             fx = f_new
             viol = viol_new
             break
         end
+        x_last = x
+        fx_last = fx
+        Δx_last = Δx
         x = x_new
         fx = f_new
         viol = viol_new
@@ -997,7 +1032,21 @@ function optimize!(w::NullSpaceWorkspace)
             isfinite(info.viol) || break
             viol = info.viol
             ξJp = info.ξJ
-            if max(norm(ξJp, Inf), viol) <= tol.kkt && viol <= tol.infeas
+            cert_p = _kkt_certificate(
+                info.∇f,
+                info.Jh,
+                info.λ,
+                info.Jg,
+                info.μfull,
+                info.g,
+                viol;
+                ξJ=info.ξJ,
+                conic=info.sd !== nothing,
+            )
+            if cert_p.stationarity <= tol.kkt &&
+                cert_p.complementarity <= tol.kkt &&
+                cert_p.dual <= tol.kkt &&
+                viol <= tol.infeas
                 status = :converged
                 maxiter_reached = false
                 fx = info.fx
@@ -1135,6 +1184,9 @@ function optimize!(w::NullSpaceWorkspace)
                 acc && break
             end
             acc || break
+            x_last = x
+            fx_last = info.fx
+            Δx_last = norm(t_acc .* d_acc, Inf)
             x = x .+ t_acc .* d_acc
         end
         fx = info.fx
@@ -1149,22 +1201,86 @@ function optimize!(w::NullSpaceWorkspace)
         W = info.W
     end
 
-    convstate = ConvergenceState{Float64}(;
-        Δx=iter == 0 ? Inf : norm(x .- x0r, Inf),
-        Δf=obj === nothing ? Inf : (iter == 0 ? Inf : abs(fx - obj(x0r)) * fscale),
-        relΔf=Inf,
-        kkt_residual=obj === nothing ? viol : max(norm(ξJ, Inf) * fscale, viol),
-        ipopt_residual=obj === nothing ? viol : max(norm(ξJ, Inf) * fscale, viol),
-        infeas=viol,
-        x_converged=status !== :max_iter,
-        fabs_converged=status !== :max_iter,
-        frel_converged=status !== :max_iter,
-        kkt_converged=status === :converged,
-        ipopt_converged=status === :converged,
-        infeas_converged=viol <= tol.infeas,
-        f_increased=false,
-        converged=status === :converged,
-    )
+    # The final re-evaluation: every reported quantity (objective,
+    # violation, multipliers, derivatives) must describe the returned x
+    # after every exit path — the last accepted step (in the main loop or
+    # the polish) can leave the cached evaluation at the previous point.
+    if info !== nothing
+        info_f = dirfun(x)
+        if isfinite(info_f.viol)
+            info = info_f
+            fx = info.fx
+            viol = info.viol
+            ξJ = info.ξJ
+            λ = info.λ
+            μI = info.μI
+            μfull = info.μfull
+            Λ = info.Λ
+            W = info.W
+        end
+    end
+
+    # The independent KKT certificate at the returned point, honoring
+    # the workspace's convergence criteria. The reported residuals are in
+    # original units (the scaled certificate is the tolerance space, as
+    # documented in NullSpaceOptions); the changes are those of the last
+    # accepted step.
+    convstate = if info === nothing || !isfinite(info.viol)
+        ConvergenceState{Float64}(;
+            kkt_residual=Inf, ipopt_residual=Inf, infeas=viol, converged=false
+        )
+    else
+        cert = _kkt_certificate(
+            info.∇f,
+            info.Jh,
+            info.λ,
+            info.Jg,
+            info.μfull,
+            info.g,
+            viol;
+            ξJ=info.ξJ,
+            conic=info.sd !== nothing,
+        )
+        Δx_c = Δx_last
+        Δf_c = (iter == 0 || obj === nothing) ? Inf : abs(fx - fx_last) * fscale
+        relΔf_c = obj === nothing ? Inf : Δf_c / (abs(fx * fscale) + tol.frel)
+        x_conv = Δx_c < tol.x
+        fabs_conv = Δf_c < tol.fabs
+        frel_conv = relΔf_c < tol.frel
+        kkt_conv =
+            cert.stationarity <= tol.kkt &&
+            cert.complementarity <= tol.kkt &&
+            cert.dual <= tol.kkt
+        infeas_conv = viol <= tol.infeas
+        converged = if obj === nothing
+            infeas_conv
+        elseif convcriteria isa GenericCriteria
+            (x_conv || fabs_conv || frel_conv) && infeas_conv
+        else
+            kkt_conv && infeas_conv
+        end
+        kkt_orig = fscale * max(cert.stationarity, cert.complementarity, cert.dual)
+        ConvergenceState{Float64}(;
+            Δx=Δx_c,
+            Δf=Δf_c,
+            relΔf=relΔf_c,
+            kkt_residual=kkt_orig,
+            ipopt_residual=kkt_orig,
+            infeas=viol,
+            x_converged=x_conv,
+            fabs_converged=fabs_conv,
+            frel_converged=frel_conv,
+            kkt_converged=kkt_conv,
+            ipopt_converged=kkt_conv,
+            infeas_converged=infeas_conv,
+            f_increased=(iter > 0) && obj !== nothing && fx > fx_last,
+            converged=converged,
+        )
+    end
+    if convstate.converged && status !== :converged
+        status = :converged
+        maxiter_reached = false
+    end
     w.state = (; W=copy(W), λ=copy(λ), μ=copy(μI), Λ=Λ)
     fmin = obj === nothing ? 0.0 : fx * fscale
     gr = GenericResult(
@@ -1220,6 +1336,39 @@ function _violation(h, g, v_sd)
     v_eq = isempty(h) ? 0.0 : maximum(abs, h)
     v_ineq = isempty(g) ? 0.0 : maximum(max.(g, 0.0); init=0.0)
     return max(v_eq, v_ineq, v_sd)
+end
+
+# The independent KKT certificate at a point (scaled space): stationarity
+# recomputed from the multipliers and Jacobians (not taken from the flow's
+# ξJ), complementarity max|μ·g|, dual feasibility (negative inequality
+# multipliers) and the primal violation passed in (the unscreened value).
+struct KKTCertificate
+    stationarity::Float64
+    complementarity::Float64
+    dual::Float64
+    primal::Float64
+end
+
+function _kkt_certificate(∇f, Jh, λ, Jg, μ, g, viol; ξJ=nothing, conic=false)
+    if conic && ξJ !== nothing
+        # With semidefinite blocks the stationarity includes the conic
+        # dual term Σ DP_j*Λ_j, which the extension's conic projection
+        # provides (ξJ is its residual).
+        stat∞ = isempty(ξJ) ? 0.0 : maximum(abs, ξJ)
+    else
+        n = length(∇f)
+        stat = collect(float.(∇f))
+        if !isempty(λ) && size(Jh, 1) > 0
+            stat .+= Jh' * λ
+        end
+        if !isempty(μ) && size(Jg, 1) > 0
+            stat .+= Jg' * μ
+        end
+        stat∞ = n == 0 ? 0.0 : maximum(abs, stat)
+    end
+    comp = isempty(μ) ? 0.0 : maximum(abs, μ .* g)
+    dual = isempty(μ) ? 0.0 : max(0.0, -minimum(μ))
+    return KKTCertificate(stat∞, comp, dual, viol)
 end
 
 # The semidefinite terms of the merit function: the linear part
